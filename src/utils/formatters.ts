@@ -10,6 +10,14 @@ export function escapeHtml(text: string): string {
     .replace(/'/g, '&#039;');
 }
 
+export function formatStoredSchedule(schedule?: string | null): string {
+  return escapeHtml((schedule ?? '')
+    .replace(/<\/?(?:b|strong|i|em)>/gi, '')
+    .replace(/^\s*(?:(?:📆|📅|🗓️?|⏰)\s*)?Расписание(?: интенсива)?\s*:\s*/i, '')
+    .trim()
+    .slice(0, 350));
+}
+
 export const durationOptions = new Map([
   [60, "1 час"],
   [90, "1,5 часа"],
@@ -153,7 +161,7 @@ export function formatProgram(program: any): string {
     }
 
     if (program.schedule) {
-      message += `⏰ <b>Расписание:</b> ${escapeHtml(program.schedule)}\n`;
+      message += `⏰ <b>Расписание:</b> ${formatStoredSchedule(program.schedule)}\n`;
     }
   }
 
@@ -178,7 +186,7 @@ export function formatProgram(program: any): string {
   return message;
 }
 
-export async function formatApplication(app: any) {
+export async function formatApplication(app: any, heading = `⏳ <b>ЗАЯВКА #${app.id}</b>`) {
 
   const userName = escapeHtml(app.user_name || "Без имени");
   const phone = escapeHtml(app.user_phone || "не указан");
@@ -251,22 +259,27 @@ export async function formatApplication(app: any) {
   // ================================
   const state = paymentState(app);
   if (!datesText && app.programs?.schedule) {
-    datesText = `Расписание: ${escapeHtml(app.programs.schedule.slice(0, 350))}`;
+    datesText = `📅 <b>Расписание:</b> ${formatStoredSchedule(app.programs.schedule)}`;
   }
   const status = state === 'review'
-    ? (isLatePayment(app) ? 'Перевод отмечен после срока брони. Уточни свободное место.' : 'Перевод ждёт сверки.')
+    ? (isLatePayment(app) ? 'Перевод отмечен после срока брони. Уточни свободное место.' : '⏳ ожидает подтверждения оплаты')
     : state === 'confirmed' ? 'Запись подтверждена.'
     : state === 'closed' ? 'Заявка закрыта.'
     : state === 'expired' ? 'Время брони истекло.'
     : 'Ученица ещё не отметила перевод.';
   const reported = app.payment_reported_at ? `Отметка о переводе · ${formatStudioDeadline(app.payment_reported_at)}` : '';
-  return [
-    `<b>Заявка №${app.id} · ${formatCurrency(app.amount)}</b>`,
-    `<b>${programTitle}</b>\n${userName} · ${phone}`,
-    [bookingType, datesText].filter(Boolean).join('\n'),
-    app.user_notes ? `Пожелания: ${notes}` : '',
-    [status, reported].filter(Boolean).join('\n'),
-  ].filter(Boolean).join('\n\n');
+  return (
+    `${heading}\n\n` +
+    `👤 <b>${userName}</b>\n` +
+    `📞 <code>${phone}</code>\n\n` +
+    `💃 <b>${programTitle}</b>\n\n` +
+    (bookingType ? `${bookingType}\n\n` : '') +
+    (datesText ? `${datesText}\n\n` : '') +
+    `💰 <b>${formatCurrency(app.amount)}</b>\n` +
+    `📝 <b>Комментарий:</b> ${notes}\n\n` +
+    `📌 Статус: ${status}` +
+    (reported ? `\n${reported}` : '')
+  );
 }
 
 export function formatBooking(booking: any): string {

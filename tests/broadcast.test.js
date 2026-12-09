@@ -72,7 +72,7 @@ test('all recipients remain available with an empty catalog, and access is priva
 
   await click('admin_broadcast');
   const rows = messages.at(-1).options.reply_markup.inline_keyboard;
-  assert.deepEqual(rows.flat().map(button => button.callback_data), ['broadcast_all', 'broadcast_active', 'admin_panel']);
+  assert.deepEqual(rows.flat().map(button => button.callback_data), ['broadcast_active', 'broadcast_all', 'broadcast_cancel']);
 });
 
 test('test-send and real broadcast preserve underscores, HTML characters and the preview audience', async () => {
@@ -85,12 +85,15 @@ test('test-send and real broadcast preserve underscores, HTML characters and the
   await click('broadcast_all');
   await type(draftText);
   const preview = messages.length;
-  assert.match(messages.at(-1).text, /Предпросмотр · 2/);
-  assert.equal(messages.at(-1).options.parse_mode, undefined);
+  assert.match(messages.at(-1).text, /\(2 чел\.\)/);
+  assert.equal(messages.at(-1).options.parse_mode, 'HTML');
 
   await click('broadcast_self', preview);
   const self = messages.at(-1);
-  assert.deepEqual(self, { chatId: 123, text: `Сообщение от Ани\n\n${draftText}`, options: undefined });
+  assert.equal(self.chatId, 123);
+  assert.equal(self.options.parse_mode, 'HTML');
+  assert.match(self.text, /^💌 <b>Сообщение от Ани!<\/b>/);
+  assert.ok(self.text.includes(draftText.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')));
   assert.equal(messages.filter(message => message.chatId !== 123).length, 0);
 
   await click('broadcast_confirm', preview - 1);
@@ -99,7 +102,7 @@ test('test-send and real broadcast preserve underscores, HTML characters and the
   await Promise.all([click('broadcast_confirm', preview), click('broadcast_confirm', preview)]);
   assert.match(await untilResult(messages), /Принято Telegram: 2 из 2/);
   assert.deepEqual(messages.filter(message => message.chatId !== 123).map(message => [message.chatId, message.text, message.options]),
-    [[456, self.text, undefined], [789, self.text, undefined]]);
+    [[456, self.text, self.options], [789, self.text, self.options]]);
   assert.equal(reads, 1);
 });
 
@@ -115,7 +118,7 @@ test('audience errors and missing text are explicit, and the draft accepts a ret
   await type('Есть изменения');
   assert.match(messages.at(-1).text, /Не удалось подготовить/);
   await type('Есть изменения');
-  assert.match(messages.at(-1).text, /Предпросмотр · 1/);
+  assert.match(messages.at(-1).text, /\(1 чел\.\)/);
 });
 
 test('explicit Telegram flood wait is retried, blocked chats are counted, and nobody is duplicated', async () => {
@@ -219,7 +222,7 @@ test('broadcast text goes through real routing even with an unfinished three-hou
   await click('admin_broadcast');
   await click('broadcast_all');
   await send({ message: { chat, from, text: 'Обновление_расписания: занятие в 19:00' } });
-  assert.match(telegram.messages.at(-1).text, /Предпросмотр · 1/);
+  assert.match(telegram.messages.at(-1).text, /\(1 чел\.\)/);
   await click('broadcast_confirm');
   assert.match(await untilResult(telegram.messages), /Принято Telegram: 1 из 1/);
   assert.match(telegram.messages.find(message => message.chatId === 456).text, /Обновление_расписания/);

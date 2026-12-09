@@ -1,3 +1,4 @@
+import { studioDate } from '../../utils/bookingRules';
 import { supabase } from '../supabase';
 import { Booking, BookingWithRelations } from '../models/Booking';
 
@@ -179,9 +180,11 @@ export class BookingService {
   async getByUserId(userId: number, page: number, pageSize: number): Promise<BookingWithRelations[]> {
     const { data, error } = await supabase
       .from('bookings')
-      .select('*, programs:programs!inner(id, title, type, schedule, status, group_link)')
+      .select('*, programs:programs!inner(id, title, type, schedule, status, group_link, start_date, end_date), application:applications(session_ids)')
       .eq('user_id', userId)
       .in('status', ['confirmed', 'paid'])
+      .eq('programs.status', 'active')
+      .or(`end_date.is.null,end_date.gte.${studioDate()}`, { referencedTable: 'programs' })
       .order('id', { ascending: false })
       .range(page * pageSize, (page + 1) * pageSize);
     if (error) throw error;
@@ -201,17 +204,6 @@ export class BookingService {
 
     return data || [];
   }
-
-  async getBookingSessions(bookingId: number) {
-    const { data, error } = await supabase
-      .from("booking_sessions")
-      .select("session_id, program_sessions(session_date, session_time)")
-      .eq("booking_id", bookingId);
-
-    if (error) throw error;
-    return data;
-  }
-
 
   // Проверка, есть ли у пользователя уже активная запись на эту программу
   async hasActiveBooking(userId: number, programId: number): Promise<boolean> {

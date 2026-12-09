@@ -2,54 +2,67 @@ import type TelegramBot from 'node-telegram-bot-api';
 import type { TelegramClient } from '../bot/telegramClient';
 import { ProgramService } from '../database/services/ProgramService';
 import { Program } from '../database/models/Program';
-import { escapeHtml, formatCurrency, formatDate, formatProgram } from '../utils/formatters';
+import { escapeHtml, formatProgram } from '../utils/formatters';
 import { buttonLabel, pageButtons } from '../utils/keyboards';
 import { isProgramOpen } from '../utils/bookingRules';
 
-const formats: Record<Program['type'], string> = {
-  group: 'Групповые',
-  open_group: 'Открытая группа',
-  intensive: 'Интенсивы',
-  individual: 'Индивидуальные',
+const formats = {
+  group: { title: '👥 ГРУППОВЫЕ ЗАНЯТИЯ', icon: '👥' },
+  intensive: { title: '🔥 ИНТЕНСИВЫ', icon: '🔥' },
+  open_group: { title: '🚪 ОТКРЫТЫЕ ГРУППЫ', icon: '🚪' },
+  individual: { title: '👤 ИНДИВИДУАЛЬНЫЕ ЗАНЯТИЯ', icon: '👤' },
 };
 
 export class ProgramsHandler {
   constructor(private bot: TelegramClient, private programService: ProgramService) {}
 
   async showPrograms(chatId: number, type = 'all', page = 0, messageId?: number): Promise<void> {
-    const programs = (await this.programService.getAllActive()).filter(isProgramOpen);
-    const availableTypes = Object.keys(formats).filter(format => programs.some(program => program.type === format));
-    const programList = type === 'all' ? programs : programs.filter(program => program.type === type);
-    const pageSize = 5;
-    const currentPage = Math.min(page, Math.max(0, Math.ceil(programList.length / pageSize) - 1));
-    const displayed = programList.slice(currentPage * pageSize, (currentPage + 1) * pageSize);
-    const rows: TelegramBot.InlineKeyboardButton[][] = displayed.map(program => [{
-      text: buttonLabel(program.title, 42), callback_data: `program_${program.id}`,
-    }]);
-    const pagination = pageButtons(currentPage, (currentPage + 1) * pageSize < programList.length, `catalog_${type}_`);
-    if (pagination.length) rows.push(pagination);
-    if (type !== 'all') {
-      rows.push([{ text: 'Все занятия', callback_data: 'catalog_all_0' }]);
-    } else if (availableTypes.length > 1) {
-      for (let i = 0; i < availableTypes.length; i += 2) {
-        rows.push(availableTypes.slice(i, i + 2).map(format => ({
-          text: formats[format as Program['type']], callback_data: `catalog_${format}_0`,
-        })));
-      }
+    const programs = (await this.programService.getAllActive()).filter(program =>
+      isProgramOpen(program) && (type === 'all' || program.type === type),
+    );
+    const types = Object.keys(formats) as Program['type'][];
+    const ordered = types.flatMap(kind => programs.filter(program => program.type === kind));
+    const pageSize = 8;
+    const currentPage = Math.min(page, Math.max(0, Math.ceil(ordered.length / pageSize) - 1));
+    const displayed = ordered.slice(currentPage * pageSize, (currentPage + 1) * pageSize);
+    const rows: TelegramBot.InlineKeyboardButton[][] = [];
+    const sections: string[] = [];
+
+    for (const kind of types) {
+      const visible = displayed.filter(program => program.type === kind);
+      if (!visible.length) continue;
+      const format = formats[kind];
+      const lines = visible.map((program, index) => {
+        rows.push([{ text: `${format.icon} ${buttonLabel(program.title, 25)}`, callback_data: `program_${program.id}` }]);
+        let price = `   💰 ${program.price} ₽`;
+        if (program.type === 'open_group') {
+          price = `   💰 <b>4 занятия:</b> ${program.price} ₽`;
+          if (program.single_price != null) price += `\n   💳 <b>Разовое:</b> ${program.single_price} ₽`;
+        }
+        const free = Math.max(0, program.max_participants - program.current_participants);
+        return `${index + 1}. <b>${escapeHtml(buttonLabel(program.title, 100))}</b>\n` +
+          (program.start_date ? `   📅 ${escapeHtml(program.start_date)}\n` : '') +
+          `   👥 ${free} мест\n${price}`;
+      });
+      sections.push(`<b>${format.title}</b>\n\n${lines.join('\n\n')}`);
     }
-    rows.push([
-      { text: '← Меню', callback_data: 'nav_start' },
-      { text: 'Написать Ане', url: 'https://t.me/anv_karelina' },
-    ]);
-    const heading = type === 'all' ? 'Выбери занятие' : formats[type as Program['type']];
-    const list = displayed.map(program => {
-      const price = program.type === 'open_group' && program.single_price
-        ? `от ${formatCurrency(Math.min(program.single_price, program.price))}`
-        : formatCurrency(program.price);
-      const date = program.start_date ? ` · ${formatDate(program.start_date)}` : '';
-      return `<b>${escapeHtml(buttonLabel(program.title, 100))}</b>\n${formats[program.type] || 'Занятие'}${date} · ${price}`;
-    }).join('\n\n');
-    const text = `<b>${heading}</b>\n\n${list || 'Сейчас здесь нет открытых занятий.'}`;
+
+    const pagination = pageButtons(currentPage, (currentPage + 1) * pageSize < ordered.length, `catalog_${type}_`);
+    if (pagination.length) rows.push(pagination);
+    if (type !== 'all') rows.push([{ text: '📋 Все программы', callback_data: 'nav_programs' }]);
+    if (sections.length) {
+      rows.push([
+        { text: '💬 Спросить Аню', url: 'https://t.me/anv_karelina' },
+        { text: '🏠 В меню', callback_data: 'nav_start' },
+      ]);
+    } else {
+      rows.push(
+        [{ text: '💬 Написать Ане', url: 'https://t.me/anv_karelina' }],
+        [{ text: '🏠 В меню', callback_data: 'nav_start' }],
+      );
+    }
+    const text = sections.length ? `💃 <b>Запись открыта!</b>\n\n${sections.join('\n\n──────────────\n\n')}`
+      : '📭 Сейчас нет активных занятий.\n\nСледи за обновлениями 💛';
     await this.showScreen(chatId, text, rows, messageId);
   }
 
@@ -57,26 +70,32 @@ export class ProgramsHandler {
     const program = await this.programService.getById(programId);
     if (!program || !isProgramOpen(program)) {
       await this.showScreen(chatId, 'Запись на это занятие закрыта.', [
-        [{ text: '← Все занятия', callback_data: 'catalog_all_0' }],
+        [{ text: '📋 Все программы', callback_data: 'nav_programs' }],
       ], messageId);
       return;
     }
     const rows: TelegramBot.InlineKeyboardButton[][] = [];
     let display = program;
     if (program.type === 'individual') {
-      rows.push([{ text: 'Договориться с Аней', url: 'https://t.me/anv_karelina' }]);
+      rows.push([{ text: '📝 Записаться', callback_data: `book_${programId}` }]);
     } else if (program.type === 'open_group') {
-      rows.push([{ text: 'Выбрать формат и даты', callback_data: `book_${programId}` }]);
+      rows.push([{ text: '📝 Записаться', callback_data: `book_${programId}` }]);
     } else {
       const free = await this.programService.getAvailablePlaces(programId);
       display = { ...program, current_participants: Math.max(0, program.max_participants - free) };
-      if (free > 0) rows.push([{ text: 'Записаться', callback_data: `book_${programId}` }]);
-      else rows.push([{ text: 'Уточнить у Ани', url: 'https://t.me/anv_karelina' }]);
+      if (free > 0) rows.push([{ text: '📝 Записаться', callback_data: `book_${programId}` }]);
+      else rows.push([{ text: '💬 Спросить Аню', url: 'https://t.me/anv_karelina' }]);
     }
-    rows.push([
-      { text: '← Все занятия', callback_data: 'catalog_all_0' },
-      { text: 'Адрес студии', callback_data: 'nav_studio' },
-    ]);
+    rows.push(
+      [
+        { text: '📍 Адрес студии', callback_data: 'nav_studio' },
+        { text: '👗 Что взять', callback_data: 'nav_equipment' },
+      ],
+      [
+        { text: '📋 Все программы', callback_data: 'nav_programs' },
+        { text: '🏠 В начало', callback_data: 'nav_start' },
+      ],
+    );
     const card = formatProgram({ ...display, description: display.description?.slice(0, 1000), schedule: display.schedule?.slice(0, 900) });
     await this.showScreen(chatId, card, rows, messageId);
   }

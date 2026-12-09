@@ -14,6 +14,8 @@ export interface Booking {
 }
 
 export interface BookingWithRelations extends Booking {
+  application?: { session_ids: number[] | null } | null;
+
   programs?: {
     id: number;
     title: string;
@@ -21,6 +23,8 @@ export interface BookingWithRelations extends Booking {
     schedule: string;
     single_price?: number;
     status: string;
+    start_date?: string | null;
+    end_date?: string | null;
     group_link?: string | null;
   };
 

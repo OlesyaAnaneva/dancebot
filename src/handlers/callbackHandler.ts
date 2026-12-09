@@ -421,7 +421,7 @@ export class CallbackHandler {
         break;
       case 'nav_start':
         await this.bookingHandler.resetSession(chatId);
-        await this.bot.sendMessage(chatId, 'Что хочешь сделать?', { reply_markup: generateMainKeyboard() });
+        await this.bot.sendMessage(chatId, 'Выберите действие', { reply_markup: generateMainKeyboard() });
         break;
       case 'nav_programs':
       case 'nav_prices':
@@ -443,7 +443,7 @@ export class CallbackHandler {
 
   private async showInfoBlocks(chatId: number): Promise<void> {
     try {
-      const infoMessage = `<b>Как подготовиться к занятию</b>\n\n`;
+      const infoMessage = `ℹ️ <b>Тут все важная информация</b>\n\n`;
 
       const keyboard = {
         inline_keyboard: [

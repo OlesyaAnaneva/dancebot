@@ -1,8 +1,7 @@
 import type TelegramBot from 'node-telegram-bot-api';
 import type { TelegramClient } from '../../bot/telegramClient';
-import { formatCurrency, escapeHtml } from '../../utils/formatters';
+import { formatApplication, escapeHtml } from '../../utils/formatters';
 import { AdminService } from '../services/AdminService';
-import { isLatePayment } from '../../utils/bookingRules';
 import { Application } from '../models/Application';
 
 export class NotificationService {
@@ -25,17 +24,25 @@ export class NotificationService {
     }
   ): Promise<void> {
 
-    const message = '💳 <b>Перевод на проверке</b>\n\n' +
-      `Заявка №${application.id} · <b>${formatCurrency(application.amount)}</b>\n` +
-      `${escapeHtml(userData.userName)} · ${escapeHtml(userData.programTitle)}` +
-      (isLatePayment(application) ? '\n\nУченица отметила перевод после окончания брони.' : '');
-
-    await this.sendToAdmins(message, {
-      reply_markup: { inline_keyboard: [
-        [{ text: 'Открыть заявку', callback_data: `admin_application_${application.id}` }],
-        [{ text: 'Все переводы', callback_data: 'admin_applications' }],
-      ] },
-    });
+    const contact = userData.telegramUsername && /^[A-Za-z0-9_]{5,32}$/.test(userData.telegramUsername)
+      ? userData.telegramUsername : undefined;
+    const message = await formatApplication({
+      ...application,
+      user_name: userData.userName,
+      user_phone: userData.phone || application.user_phone,
+      programs: { title: userData.programTitle },
+    }, '🎉 <b>НОВАЯ ЗАЯВКА!</b>') +
+      `\n🆔 <b>ID заявки:</b> ${application.id}` +
+      (contact ? `\n💬 <b>Telegram:</b> @${escapeHtml(contact)}` : '');
+    const rows: TelegramBot.InlineKeyboardButton[][] = [
+      [
+        { text: '✅ Подтвердить', callback_data: `admin_confirm_${application.id}` },
+        { text: '❌ Отклонить', callback_data: `admin_reject_${application.id}` },
+      ],
+    ];
+    if (contact) rows.push([{ text: '💬 Написать', url: `https://t.me/${contact}` }]);
+    rows.push([{ text: '📋 Заявки', callback_data: 'admin_applications' }]);
+    await this.sendToAdmins(message, { reply_markup: { inline_keyboard: rows } });
   }
 
   async sendToAdmins(message: string, options?: TelegramBot.SendMessageOptions): Promise<void> {

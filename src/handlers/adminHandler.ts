@@ -46,9 +46,8 @@ export class AdminHandler {
   async showAdminPanel(chatId: number, userId?: number): Promise<void> {
     if (!await this.checkAccess(chatId, userId)) return;
     if (userId) this.broadcast.resetDraft(chatId, userId);
-    const queue = await this.applicationService.getPending(0, 1).catch(() => undefined);
-    await this.bot.sendMessage(chatId, '👑 <b>Управление занятиями</b>', {
-      parse_mode: 'HTML', reply_markup: generateAdminKeyboard(queue?.count),
+    await this.bot.sendMessage(chatId, '👑 <b>Панель администратора</b>\n\n Выбери действие:', {
+      parse_mode: 'HTML', reply_markup: generateAdminKeyboard(),
     });
   }
 
@@ -60,22 +59,28 @@ export class AdminHandler {
       await this.showApplications(chatId, userId, 0, messageId);
       return;
     }
-    const lines = applications.map(app =>
-      `<b>№${app.id} · ${escapeHtml(buttonLabel(app.user_name || 'Ученица', 50))}</b> · ${formatCurrency(app.amount)}\n` +
-      `${escapeHtml(buttonLabel(app.programs?.title || 'Занятие', 80))}${isLatePayment(app) ? ' · после срока брони' : ''}`
-    );
-    const rows: TelegramBot.InlineKeyboardButton[][] = applications.map(app => [{
-      text: buttonLabel(`№${app.id} · ${app.user_name || 'Ученица'}`), callback_data: `admin_application_${app.id}`,
-    }]);
     const navigation = pageButtons(page, (page + 1) * size < count, 'admin_queue_');
-    if (navigation.length) rows.push(navigation);
-    rows.push([
-      { text: 'Обновить', callback_data: `admin_queue_${page}` },
-      { text: '← Админка', callback_data: 'admin_panel' },
-    ]);
-    await this.showApplicationScreen(chatId,
-      `💳 <b>Переводы на проверке · ${count}</b>\n\n${lines.join('\n\n') || 'Все переводы обработаны.'}`,
-      rows, messageId);
+    if (!applications.length) {
+      await this.showApplicationScreen(chatId, '📭 Нет заявок, ожидающих обработки', [
+        [{ text: '🏡 В админку', callback_data: 'admin_panel' }],
+      ], messageId);
+      return;
+    }
+
+    for (const [index, app] of applications.entries()) {
+      const rows: TelegramBot.InlineKeyboardButton[][] = [
+        [
+          { text: '✅ Подтвердить', callback_data: `admin_confirm_${app.id}` },
+          { text: '❌ Отклонить', callback_data: `admin_reject_${app.id}` },
+        ],
+        [
+          { text: '🔄 Обновить список', callback_data: `admin_queue_${page}` },
+          { text: '📊 Статистика', callback_data: 'admin_stats' },
+        ],
+      ];
+      if (index === applications.length - 1 && navigation.length) rows.push(navigation);
+      await this.showApplicationScreen(chatId, await formatApplication(app), rows, index === 0 ? messageId : undefined);
+    }
   }
 
   async showApplication(
@@ -86,7 +91,7 @@ export class AdminHandler {
     const rows: TelegramBot.InlineKeyboardButton[][] = [];
     if (!app) {
       await this.showApplicationScreen(chatId, 'Заявка не найдена.', [
-        [{ text: '← К переводам', callback_data: 'admin_applications' }],
+        [{ text: '🔙 К заявкам', callback_data: 'admin_applications' }],
       ], messageId);
       return;
     }
@@ -94,21 +99,23 @@ export class AdminHandler {
     if (paymentState(app) === 'review') {
       if (mode === 'verify') {
         text += `\n\nСверь в выписке сумму <b>${formatCurrency(app.amount)}</b>. Подтверждение закрепит место и уведомит ученицу.`;
-        rows.push([{ text: 'Да, перевод найден', callback_data: `admin_verify_${app.id}` }]);
+        rows.push([{ text: '✅ Да, перевод найден', callback_data: `admin_verify_${app.id}` }]);
       } else if (mode === 'decline') {
         text += '\n\nЗакрыть заявку? Место освободится, ученица получит уведомление.';
-        rows.push([{ text: 'Да, закрыть заявку', callback_data: `admin_decline_${app.id}` }]);
+        rows.push([{ text: '❌ Да, закрыть заявку', callback_data: `admin_decline_${app.id}` }]);
       } else {
-        rows.push([{ text: 'Сверить перевод', callback_data: `admin_confirm_${app.id}` }]);
-        rows.push([{ text: 'Закрыть заявку', callback_data: `admin_reject_${app.id}` }]);
+        rows.push([
+          { text: '✅ Подтвердить', callback_data: `admin_confirm_${app.id}` },
+          { text: '❌ Отклонить', callback_data: `admin_reject_${app.id}` },
+        ]);
       }
     }
     if (app.users?.username && /^[A-Za-z0-9_]{5,32}$/.test(app.users.username)) {
-      rows.push([{ text: 'Написать ученице', url: `https://t.me/${app.users.username}` }]);
+      rows.push([{ text: '💬 Написать ученице', url: `https://t.me/${app.users.username}` }]);
     }
     rows.push(mode === 'view'
-      ? [{ text: '← К переводам', callback_data: 'admin_applications' }]
-      : [{ text: '← К заявке', callback_data: `admin_application_${app.id}` }]);
+      ? [{ text: '🔙 К заявкам', callback_data: 'admin_applications' }]
+      : [{ text: '🔙 К заявке', callback_data: `admin_application_${app.id}` }]);
     await this.showApplicationScreen(chatId, text, rows, messageId);
   }
 
@@ -425,7 +432,7 @@ export class AdminHandler {
         return;
       }
       await this.showApplicationScreen(adminId, `Заявка №${applicationId} закрыта.`, [
-        [{ text: '← К переводам', callback_data: 'admin_applications' }],
+        [{ text: '🔙 К заявкам', callback_data: 'admin_applications' }],
       ], messageId);
 
       // Отправляем уведомление пользователю, если есть telegram_id
@@ -532,7 +539,7 @@ export class AdminHandler {
     }
     await this.showApplicationScreen(adminId, `✅ Оплата по заявке №${applicationId} подтверждена.` +
       (notified ? '' : '\nУведомление ученице не доставлено. Напиши ей вручную.'), [
-        [{ text: '← К переводам', callback_data: 'admin_applications' }],
+        [{ text: '🔙 К заявкам', callback_data: 'admin_applications' }],
       ], messageId);
   }
 

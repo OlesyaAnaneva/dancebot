@@ -18,7 +18,7 @@ function createStudio() {
     id: 31, type: 'group', status: 'active', title: 'High Heels · начинающие', description: 'Мягкий старт и базовые шаги.',
     start_date: '2099-12-11', updated_at: '2099-11-10', price: 1500,
     duration_minutes: 60, max_participants: 4, current_participants: 0,
-    schedule: 'Пт 19:00', group_link: 'https://t.me/+sample',
+    schedule: '📆 <b>Расписание:</b>\n\nПт <b>19:00</b>', group_link: 'https://t.me/+sample',
   };
   const lesson = { id: 1, program_id: program.id, session_date: '2099-12-11', session_time: '19:00' };
   const messages = new Map();
@@ -26,12 +26,15 @@ function createStudio() {
   let lastId = 0;
   let lastUpdate = 0;
   let booking;
+  let storedBookings;
+  let scheduleRows = [lesson];
   let application;
   let reports = 0;
   let approvals = 0;
   let reservations = 0;
   let transport;
   let reserveError;
+  const allBookings = () => storedBookings ?? (booking ? [{ ...booking, programs: program }] : []);
   let catalog = [program];
   const guide = { id: 55, title: 'Что взять на занятие', content: 'Старый текст', is_published: true };
 
@@ -71,7 +74,7 @@ function createStudio() {
       getAllActive: async () => catalog,
       getById: async id => catalog.find(p => p.id === id),
       getAvailablePlaces: async () => 3,
-      getSessions: async () => [lesson],
+      getSessions: async id => scheduleRows.filter(row => row.program_id === id),
       getUpcomingSessionsByProgram: async () => [lesson],
       getSessionAvailability: async () => [...Array(12)].map((_, i) => ({
         id: i + 1, session_date: `2099-12-${String(i + 11).padStart(2, '0')}`,
@@ -85,7 +88,7 @@ function createStudio() {
       reserve: async data => {
         if (reserveError) throw reserveError;
         reservations++;
-        application = { ...data, id: 331, payment_hold_until: new Date(Date.now() + 19 * 60_000).toISOString() };
+        application = { ...data, id: 331, payment_hold_until: new Date(Date.now() + 240 * 60_000).toISOString() };
         return application;
       },
       getForUser: async (id, userId) => application && application.id === id && application.user_id === userId ? getApplication() : null,
@@ -106,7 +109,7 @@ function createStudio() {
     });
     Object.assign(studentFlow.bookingService, {
       hasActiveBooking: async () => Boolean(booking),
-      getByUserId: async () => booking ? [{ ...booking, programs: program }] : [],
+      getByUserId: async (_userId, page, size) => allBookings().slice(page * size, (page + 1) * size + 1),
       confirmPayment: async id => {
         assert.equal(id, application.id);
         assert.ok(application.payment_reported_at);
@@ -149,14 +152,21 @@ function createStudio() {
     received: () => ({ application, reports, approvals, reservations }),
     failReservation: error => { reserveError = error; },
     setCatalog: items => { catalog = items; },
+    setBookings: items => { storedBookings = items; },
+    setSchedule: items => { scheduleRows = items; },
   };
 }
 
 async function chooseGroup(studio) {
   const { send, click, last, capture } = studio;
   await send(456, { text: '/start' });
+  assert.deepEqual(last(456).reply_markup.inline_keyboard.map(row => row.map(button => button.text)), [
+    ['💃 Записаться'], ['📅 Мои занятия', '🗓 Расписание студии'], ['ℹ️ Информация'],
+  ]);
+  assert.match(last(456).text, /👋 <b>Привет, Маша!<\/b>/);
   capture('Меню ученицы', last(456));
   await click(456, 'nav_programs');
+  assert.match(last(456).text, /💃 <b>Запись открыта!<\/b>/);
   assert.match(last(456).text, /1.?500 ₽/);
   capture('Каталог занятий', last(456));
   await click(456, 'program_31');
@@ -167,6 +177,7 @@ async function chooseGroup(studio) {
 test('actual button routes lead from catalog and phone to persisted payment and admin approval', async () => {
   const studio = createStudio();
   const { send, click, last, history, received, capture, restart } = studio;
+  const buttonsFor = message => message.reply_markup.inline_keyboard[0].map(button => button.text);
   await chooseGroup(studio);
   assert.equal(last(456).reply_markup.keyboard[0][0].request_contact, true);
   await send(456, { contact: { user_id: 456, phone_number: '+79990001234' } });
@@ -175,7 +186,9 @@ test('actual button routes lead from catalog and phone to persisted payment and 
   await click(456, 'notes_skip');
   assert.equal(received().reservations, 1);
   assert.equal(history(123).length, 0, 'Anya only sees reports');
-  assert.match(last(456).text, /Расписание: Пт 19:00/);
+  assert.match(last(456).text, /<b>Расписание:<\/b>\nПт 19:00/);
+  assert.doesNotMatch(last(456).text, /&lt;\/?b&gt;/);
+  assert.equal(last(456).reply_markup.inline_keyboard[0][0].text, '✅ Я оплатил(а)');
   capture('Бронь к оплате', last(456));
 
   restart();
@@ -192,12 +205,12 @@ test('actual button routes lead from catalog and phone to persisted payment and 
   capture('Уведомление Ане', last(123));
 
   await send(123, { text: '/admin' });
-  assert.match(last(123).reply_markup.inline_keyboard[0][0].text, /· 1/);
+  assert.equal(last(123).reply_markup.inline_keyboard[0][0].text, '📋 Заявки');
   capture('Админка', last(123));
   const adminScreen = last(123);
   await click(123, 'admin_applications');
-  assert.match(adminScreen.text, /Переводы на проверке · 1/);
-  await click(123, 'admin_application_331', adminScreen);
+  assert.match(adminScreen.text, /ЗАЯВКА #331/);
+  assert.deepEqual(buttonsFor(adminScreen), ['✅ Подтвердить', '❌ Отклонить']);
   capture('Карточка Ани', adminScreen);
   assert.equal(received().approvals, 0);
   await click(123, 'admin_confirm_331', adminScreen);
@@ -211,7 +224,7 @@ test('actual button routes lead from catalog and phone to persisted payment and 
   assert.match(last(456).text, /High Heels/);
   capture('Подтверждённое занятие', last(456));
   await click(123, 'admin_applications', adminScreen);
-  assert.match(adminScreen.text, /Все переводы обработаны/);
+  assert.match(adminScreen.text, /Нет заявок, ожидающих обработки/);
 
   if (process.env.DANCEBOT_CAPTURE_UX) {
     writeFileSync(process.env.DANCEBOT_CAPTURE_UX, JSON.stringify(studio.captures, null, 2));
@@ -265,7 +278,7 @@ test('open group dates paginate and remember the selection without offering full
   for (const id of [2, 3, 4]) await studio.click(456, `toggle_full_${id}`, dates);
   await studio.click(456, 'booking_dates_1', dates);
   await studio.click(456, 'toggle_full_10', dates);
-  assert.match(dates.text, /Выбрано 4 из 4/);
+  assert.match(dates.text, /Выбрано: <b>4\/4<\/b>/);
   await studio.click(456, 'full_done', dates);
   assert.ok(studio.last(456).reply_markup.keyboard[0][0].request_contact);
 });
@@ -291,4 +304,46 @@ test('admin guide content can be previewed and saved from the previously dead ed
   assert.equal(studio.guide.is_published, false);
   await studio.click(123, 'admin_guide_publish_55');
   assert.equal(studio.guide.is_published, true);
+});
+
+
+test('Мои занятия uses the original buttons and hides archived, past and duplicate group bookings before paging', async () => {
+  const studio = createStudio();
+  const active = { ...studio.program, id: 31, title: 'Актуальная группа' };
+  const archived = { ...active, id: 32, status: 'inactive', title: 'Архивная группа' };
+  const ended = { ...active, id: 33, end_date: '2000-01-05', title: 'Завершённый курс' };
+  const past = { ...active, id: 34, title: 'Старые даты' };
+  const oneTime = { ...active, id: 35, type: 'open_group', title: 'Прошедшее разовое' };
+  const pastPass = { ...active, id: 36, type: 'open_group', title: 'Прошедший абонемент' };
+  const currentPass = { ...active, id: 37, type: 'open_group', title: 'Действующий абонемент' };
+  const set = (programs, id, extra = {}) => ({
+    id, programs, program_id: programs.id, amount: 1500, ...extra,
+  });
+  studio.setSchedule([
+    { id: 1, program_id: 31, session_date: '2099-12-11', session_time: '19:00' },
+    { id: 2, program_id: 34, session_date: '2000-01-02', session_time: '19:00' },
+    { id: 3, program_id: 35, session_date: '2000-01-03', session_time: '19:00' },
+    { id: 4, program_id: 35, session_date: '2099-12-12', session_time: '19:00' },
+    { id: 5, program_id: 36, session_date: '2000-01-04', session_time: '19:00' },
+    { id: 6, program_id: 37, session_date: '2000-01-05', session_time: '18:30' },
+    { id: 7, program_id: 37, session_date: '2099-12-13', session_time: '20:00' },
+  ]);
+  studio.setBookings([
+    ...Array.from({ length: 17 }, (_, i) => set(archived, 90 - i)),
+    set(ended, 73), set(past, 72), set(oneTime, 71, { session_id: 3 }),
+    set(pastPass, 70, { application: { session_ids: [5] } }),
+    set(active, 69), set(active, 68), set(currentPass, 67, { application: { session_ids: [6, 7] } }),
+  ]);
+  await studio.send(456, { text: '/start' });
+  await studio.click(456, 'nav_my_bookings');
+  const screen = studio.last(456);
+  assert.match(screen.text, /^📅 <b>Мои занятия<\/b>/);
+  assert.equal((screen.text.match(/Актуальная группа/g) || []).length, 1);
+  assert.doesNotMatch(screen.text, /Архивная группа|Завершённый курс|Старые даты|Прошедшее разовое|Прошедший абонемент/);
+  assert.match(screen.text, /Действующий абонемент/);
+  assert.match(screen.text, /18:30/);
+  assert.match(screen.text, /20:00/);
+  assert.deepEqual(studio.buttons(screen).map(b => b.text), [
+    '💃 Записаться ещё', '💳 Брони и заявки', '💬 Написать Ане', '🏠 В меню',
+  ]);
 });

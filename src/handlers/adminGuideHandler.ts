@@ -31,14 +31,14 @@ export class AdminGuideHandler {
     if (chatId !== userId || !this.adminService.isAdmin(chatId)) return;
     const guides = await this.guideService.getAllForAdmin();
     const rows: TelegramBot.InlineKeyboardButton[][] = guides.map(guide => guide.is_published ? [
-      { text: buttonLabel(guide.title, 28), callback_data: `admin_guide_edit_${guide.id}` },
-      { text: 'Снять с публикации', callback_data: `admin_guide_delete_${guide.id}` },
+      { text: `✏️ ${buttonLabel(guide.title, 28)}`, callback_data: `admin_guide_edit_${guide.id}` },
+      { text: '🗑', callback_data: `admin_guide_delete_${guide.id}` },
     ] : [
-      { text: `Восстановить · ${buttonLabel(guide.title, 26)}`, callback_data: `admin_guide_publish_${guide.id}` },
+      { text: `📚 Восстановить · ${buttonLabel(guide.title, 26)}`, callback_data: `admin_guide_publish_${guide.id}` },
     ]);
-    rows.unshift([{ text: 'Создать гайд', callback_data: 'admin_guide_create' }]);
-    rows.push([{ text: '← Админка', callback_data: 'admin_panel' }]);
-    await this.bot.sendMessage(chatId, '📚 <b>Гайды</b>\n\nВыбери гайд, чтобы изменить его текст.', {
+    rows.unshift([{ text: '➕ Создать новый гайд', callback_data: 'admin_guide_create' }]);
+    rows.push([{ text: '🔙 Назад в админку', callback_data: 'admin_panel' }]);
+    await this.bot.sendMessage(chatId, '📚 <b>Управление гайдами</b>\n\nВыбери гайд, чтобы изменить его текст.', {
       parse_mode: 'HTML', reply_markup: { inline_keyboard: rows },
     });
   }
@@ -59,7 +59,7 @@ export class AdminGuideHandler {
         const rows = (Object.keys(categories) as Category[]).map(category => [
           { text: categories[category], callback_data: `guide_category_${category}` },
         ]);
-        rows.push([{ text: 'Отмена', callback_data: 'admin_guide_cancel' }]);
+        rows.push([{ text: '❌ Отмена', callback_data: 'admin_guide_cancel' }]);
         const prompt = await this.bot.sendMessage(chatId, 'Выбери категорию гайда.', {
           reply_markup: { inline_keyboard: rows },
         });
@@ -77,8 +77,8 @@ export class AdminGuideHandler {
       const preview = await this.bot.sendMessage(chatId, `<b>${escapeHtml(draft.title)}</b>\n\n${draft.content}`, {
         parse_mode: 'HTML', disable_web_page_preview: true,
         reply_markup: { inline_keyboard: [
-          [{ text: draft.id ? 'Сохранить изменения' : 'Опубликовать', callback_data: 'admin_guide_save' }],
-          [{ text: 'Отмена', callback_data: 'admin_guide_cancel' }],
+          [{ text: draft.id ? '✅ Сохранить изменения' : '✅ Опубликовать', callback_data: 'admin_guide_save' }],
+          [{ text: '❌ Отмена', callback_data: 'admin_guide_cancel' }],
         ] },
       });
       draft.previewMessageId = preview.message_id;
@@ -88,7 +88,7 @@ export class AdminGuideHandler {
 
   private async askForContent(chatId: number): Promise<void> {
     await this.bot.sendMessage(chatId, 'Пришли текст гайда. Можно добавить ссылки.', {
-      reply_markup: { inline_keyboard: [[{ text: 'Отмена', callback_data: 'admin_guide_cancel' }]] },
+      reply_markup: { inline_keyboard: [[{ text: '❌ Отмена', callback_data: 'admin_guide_cancel' }]] },
     });
   }
 
@@ -99,7 +99,7 @@ export class AdminGuideHandler {
     if (data === 'admin_guide_create') {
       this.draft = {};
       await this.bot.sendMessage(chatId, 'Напиши название нового гайда.', {
-        reply_markup: { inline_keyboard: [[{ text: 'Отмена', callback_data: 'admin_guide_cancel' }]] },
+        reply_markup: { inline_keyboard: [[{ text: '❌ Отмена', callback_data: 'admin_guide_cancel' }]] },
       });
     } else if (data === 'admin_guide_cancel') {
       this.resetDraft();
@@ -149,8 +149,8 @@ export class AdminGuideHandler {
       } else if (action[1] === 'delete') {
         await this.bot.sendMessage(chatId, `Снять гайд «${guide.title}» с публикации?`, {
           reply_markup: { inline_keyboard: [
-            [{ text: 'Да, снять с публикации', callback_data: `admin_guide_unpublish_${guideId}` }],
-            [{ text: 'Отмена', callback_data: 'admin_guides' }],
+            [{ text: '🗑 Да, снять с публикации', callback_data: `admin_guide_unpublish_${guideId}` }],
+            [{ text: '❌ Отмена', callback_data: 'admin_guides' }],
           ] },
         });
       } else {

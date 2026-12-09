@@ -136,14 +136,17 @@ export class ApplicationService {
     return { total, pending, approved, paid, rejected, totalAmount };
   }
 
-  async getUserApplications(userId: number, page: number, pageSize: number): Promise<ApplicationWithRelations[]> {
-    const { data, error } = await supabase
-      .from('applications')
-      .select('*, programs(*)')
-      .eq('user_id', userId)
-      .neq('status', 'paid')
-      .order('id', { ascending: false })
-      .range(page * pageSize, (page + 1) * pageSize);
+  async getUserApplications(
+    userId: number, page: number, pageSize: number, openOnly = false,
+  ): Promise<ApplicationWithRelations[]> {
+    let query = supabase.from('applications').select('*, programs(*)').eq('user_id', userId);
+    if (openOnly) {
+      query = query.in('status', ['pending', 'approved'])
+        .or(`payment_hold_until.is.null,payment_reported_at.not.is.null,payment_hold_until.gt.${new Date().toISOString()}`);
+    } else {
+      query = query.neq('status', 'paid');
+    }
+    const { data, error } = await query.order('id', { ascending: false }).range(page * pageSize, (page + 1) * pageSize);
     if (error) throw error;
     return (data ?? []) as ApplicationWithRelations[];
   }

@@ -4,7 +4,7 @@ import { ApplicationService } from '../database/services/ApplicationService';
 import { AvailableSession, ProgramService } from '../database/services/ProgramService';
 import { UserService } from '../database/services/UserService';
 import { NotificationService } from '../database/services/NotificationService';
-import { escapeHtml, formatCurrency, formatDate, formatSchedule } from '../utils/formatters';
+import { escapeHtml, formatCurrency, formatDate, formatSchedule, formatStoredSchedule } from '../utils/formatters';
 import { BookingService } from '../database/services/BookingService';
 import { Program } from '../database/models/Program';
 import { bookingErrorMessage, formatStudioDeadline, isLatePayment, isProgramOpen, isUpcomingSession, paymentState } from '../utils/bookingRules';
@@ -139,20 +139,21 @@ export class BookingHandler {
     if (!session) return;
     const dates = (await this.programService.getSessionAvailability(program.id))
       .filter(date => isUpcomingSession(date) && date.free_places > 0);
-    const options: TelegramBot.InlineKeyboardButton[][] = [];
-    if (program.single_price && dates.length) {
-      options.push([{ text: `Разовое · ${formatCurrency(program.single_price)}`, callback_data: `option_single_${program.id}` }]);
+    const options: TelegramBot.InlineKeyboardButton[] = [];
+    let text = '🎪 <b>Открытая группа</b>\n\nВыберите вариант участия:\n\n';
+    if (program.price > 0) {
+      options.push({ text: '✅ 4 занятия', callback_data: `option_full_${program.id}` });
+      text += `1. <b>4 занятия (полный цикл)</b>\n   • Стоимость: ${formatCurrency(program.price)}\n\n`;
     }
-    if (dates.length >= 4) {
-      options.push([{ text: `4 занятия · ${formatCurrency(program.price)}`, callback_data: `option_full_${program.id}` }]);
+    if (program.single_price && program.single_price > 0) {
+      options.push({ text: '🎫 Разовое', callback_data: `option_single_${program.id}` });
+      text += `${options.length}. <b>Разовое посещение</b>\n   • Стоимость: ${formatCurrency(program.single_price)}`;
     }
-    const message = await this.bot.sendMessage(chatId,
-      `<b>${escapeHtml(program.title)}</b>\n\n` +
-      (options.length ? 'Выбери формат. Даты можно посмотреть до отправки телефона.' : 'Сейчас нет свободных дат для записи.'),
-      {
-        parse_mode: 'HTML',
-        reply_markup: { inline_keyboard: [...options, [{ text: '← К занятиям', callback_data: 'booking_cancel' }]] },
-      });
+    const rows = options.length ? [options] : [];
+    rows.push([{ text: '❌ Отмена', callback_data: 'booking_cancel' }]);
+    const message = await this.bot.sendMessage(chatId, text.trimEnd(), {
+      parse_mode: 'HTML', reply_markup: { inline_keyboard: rows },
+    });
     session.optionMessageId = message.message_id;
   }
 
@@ -164,15 +165,15 @@ export class BookingHandler {
       displayPrice = program.single_price;
     }
 
-    const title = `<b>${escapeHtml(program.title)}</b> · ${formatCurrency(displayPrice)}`;
+    const title = `📝 <b>Запись на программу</b>\n\n<b>${escapeHtml(program.title)}</b>\n💰 <b>Стоимость:</b> ${formatCurrency(displayPrice)}`;
     const user = await this.userService.getByTelegramId(chatId);
     if (session && user?.phone_verified_at && user.phone) {
       const message = await this.bot.sendMessage(chatId, `${title}\n\nКакой номер оставить Ане для связи?`, {
         parse_mode: 'HTML',
         reply_markup: { inline_keyboard: [
-          [{ text: `Использовать номер •••• ${user.phone.slice(-4)}`, callback_data: 'booking_phone_saved' }],
-          [{ text: 'Отправить другой номер', callback_data: 'booking_phone_new' }],
-          [{ text: '← К занятиям', callback_data: 'booking_cancel' }],
+          [{ text: `✅ Использовать номер •••• ${user.phone.slice(-4)}`, callback_data: 'booking_phone_saved' }],
+          [{ text: '📱 Отправить другой номер', callback_data: 'booking_phone_new' }],
+          [{ text: '❌ Отмена', callback_data: 'booking_cancel' }],
         ] },
       });
       session.contactMessageId = message.message_id;
@@ -183,8 +184,9 @@ export class BookingHandler {
 
   private async showContactKeyboard(chatId: number, title?: string): Promise<void> {
     await this.bot.sendMessage(chatId, (title ? `${title}\n\n` : '') +
-      '📱 Отправь свой номер кнопкой ниже. Аня сможет связаться с тобой по поводу этой записи.\n\n' +
-      'Чтобы выйти из записи, отправь /start.', { parse_mode: 'HTML', reply_markup: contactKeyboard });
+      '👇 <b>Важно!</b> Пожалуйста, нажмите кнопку <b>«📱 Отправить номер»</b> ниже.\n' +
+      'Если вы введёте номер вручную, бот не сможет продолжить.\n\n' +
+      '⚠️ <i>Нажимая «Отправить номер», вы соглашаетесь на обработку персональных данных.</i>', { parse_mode: 'HTML', reply_markup: contactKeyboard });
   }
 
   async useSavedPhone(chatId: number, messageId: number, useSaved: boolean): Promise<void> {
@@ -223,13 +225,16 @@ export class BookingHandler {
     });
     const prompt = await this.bot.sendMessage(
       chatId,
-      '📝 <b>Пожелания к занятию</b>\n\n' +
-      'Если хочешь, расскажи, что тебе хотелось бы отработать. Можно сразу перейти к брони.',
+      `📝 <b>Пара нюансов</b>\n\n` +
+      'Будет круто, если напишешь:\n' +
+      '🩹 травмы или ограничения\n' +
+      '🎯 цель на занятие\n\n' +
+      '👇 это не обязательно, но очень помогает 💛',
       {
         parse_mode: 'HTML',
         reply_markup: {
           inline_keyboard: [
-            [{ text: 'Пропустить пожелания', callback_data: 'notes_skip' }]
+            [{ text: '✅ Нет, всё отлично', callback_data: 'notes_skip' }]
           ]
         }
       }
@@ -320,7 +325,7 @@ export class BookingHandler {
         });
       } else if (await this.applicationService.releaseReservation(app.id, user.id)) {
         await this.bot.sendMessage(chatId, 'Бронь отменена. Можно выбрать другое занятие.', {
-          reply_markup: { inline_keyboard: [[{ text: 'Выбрать занятие', callback_data: 'nav_programs' }]] },
+          reply_markup: { inline_keyboard: [[{ text: '💃 Записаться', callback_data: 'nav_programs' }]] },
         });
       } else {
         await this.sendBookingProblem(chatId, 'Статус заявки изменился. Посмотри его в «Моих занятиях».');
@@ -352,7 +357,8 @@ export class BookingHandler {
   private async showPaymentCard(chatId: number, app: Application, title: string, schedule?: string): Promise<void> {
     const state = paymentState(app);
     const rows: TelegramBot.InlineKeyboardButton[][] = [];
-    let text = `<b>${escapeHtml(title)}</b>\nБронь №${app.id} · ${formatCurrency(app.amount)}\n\n`;
+    let text = state === 'reserved' ? '💳 <b>Как оплатить занятие</b>\n\n' : '';
+    text += `💃 <b>${escapeHtml(title)}</b>\n🆔 Бронь №${app.id}\n💰 <b>Стоимость:</b> ${formatCurrency(app.amount)}\n\n`;
     if (state === 'reserved' || state === 'expired') {
       const selected = app.session_id ? [app.session_id] : app.session_ids ?? [];
       if (selected.length) {
@@ -361,30 +367,37 @@ export class BookingHandler {
           text += dates.map(date => `• ${formatDate(date.session_date)} — ${escapeHtml(date.session_time)}`).join('\n') + '\n\n';
         }
       }
-      if (!selected.length && schedule?.trim()) {
-        text += `Расписание: ${escapeHtml(schedule.trim().slice(0, 350))}\n\n`;
+      const timetable = formatStoredSchedule(schedule);
+      if (!selected.length && timetable) {
+        text += `📅 <b>Расписание:</b>\n${timetable}\n\n`;
       }
       if (state === 'reserved' && app.payment_hold_until) {
-        text += `⏳ <b>Место удерживается до ${formatStudioDeadline(app.payment_hold_until)}</b>\n\n` +
-          `Переведи <b>${formatCurrency(app.amount)}</b> по номеру <code>${escapeHtml(config.anna.phone)}</code>\n` +
-          'Т-Банк · Анна Карелина\n\nПосле перевода нажми кнопку ниже до указанного времени.';
-        rows.push([{ text: '✅ Я перевела деньги', callback_data: `payment_report_${app.id}` }]);
-        rows.push([{ text: 'Отменить бронь', callback_data: `payment_cancel_${app.id}` }]);
+        text += 'Оплатить можно <b>любым удобным способом</b> — переводом по реквизитам ниже 👇\n\n' +
+          `<b>Получатель:</b>\n${escapeHtml(config.anna.name)}\n\n` +
+          '<b>Способы оплаты:</b>\n' +
+          `📞 <b>По номеру телефона:</b> <code>${escapeHtml(config.anna.phone)}</code> (на ТБанк)\n\n` +
+          'Ваша заявка автоматически попадёт к Ане — она проверит оплату и подтвердит запись.\n\n' +
+          `⏳ <b>Место удерживается до ${formatStudioDeadline(app.payment_hold_until)}</b>\n` +
+          'После оплаты нажмите кнопку ниже до указанного времени 👇';
+        rows.push([{ text: '✅ Я оплатил(а)', callback_data: `payment_report_${app.id}` }]);
+        rows.push([{ text: '❌ Отменить запись', callback_data: `payment_cancel_${app.id}` }]);
       } else {
         text += 'Время брони вышло, место могло освободиться. Если ты уже перевела деньги, сообщи об этом Ане.';
-        rows.push([{ text: 'Я уже перевела деньги', callback_data: `payment_report_${app.id}` }]);
+        rows.push([{ text: '✅ Я уже оплатил(а)', callback_data: `payment_report_${app.id}` }]);
       }
     } else if (state === 'review') {
       text += isLatePayment(app)
         ? '⏳ Аня проверит перевод. Отметка пришла после окончания брони, поэтому место ещё нужно уточнить.'
-        : '⏳ Перевод отмечен. Аня сверит оплату и пришлёт подтверждение.';
+        : '🎉 <b>Заявка отправлена!</b>\n\n' +
+          '<b>Что дальше:</b>\n' +
+          '1. Аня проверит вашу заявку\n2. Подтвердит оплату\n3. Отправит подтверждение записи';
     } else {
       text += state === 'confirmed' ? '✅ Запись подтверждена. Даты и адрес смотри в «Моих занятиях».' : 'Бронь закрыта.';
     }
     rows.push(state === 'confirmed'
-      ? [{ text: 'Мои занятия', callback_data: 'nav_my_bookings' }]
-      : [{ text: 'К броням и заявкам', callback_data: 'mine_applications_0' }]);
-    rows.push([{ text: 'Написать Ане', url: 'https://t.me/anv_karelina' }]);
+      ? [{ text: '📅 Мои занятия', callback_data: 'nav_my_bookings' }]
+      : [{ text: '💳 Брони и заявки', callback_data: 'mine_applications_0' }]);
+    rows.push([{ text: '💬 Написать Ане', url: 'https://t.me/anv_karelina' }]);
     await this.bot.sendMessage(chatId, text, { parse_mode: 'HTML', reply_markup: { inline_keyboard: rows } });
   }
 
@@ -395,9 +408,9 @@ export class BookingHandler {
   private async sendBookingProblem(chatId: number, text: string): Promise<void> {
     await this.bot.sendMessage(chatId, text, {
       reply_markup: { inline_keyboard: [
-        [{ text: 'Мои занятия', callback_data: 'nav_my_bookings' }],
-        [{ text: 'К занятиям', callback_data: 'nav_programs' }],
-        [{ text: 'Написать Ане', url: 'https://t.me/anv_karelina' }],
+        [{ text: '📅 Мои занятия', callback_data: 'nav_my_bookings' }],
+        [{ text: '💃 Посмотреть программы', callback_data: 'nav_programs' }],
+        [{ text: '💬 Написать Ане', url: 'https://t.me/anv_karelina' }],
       ] },
     });
   }
@@ -463,7 +476,7 @@ export class BookingHandler {
     const rows: TelegramBot.InlineKeyboardButton[][] = visibleDates
       .slice(currentPage * pageSize, (currentPage + 1) * pageSize)
       .map(date => [{
-        text: `${selected.includes(date.id) ? '✓ ' : ''}${formatDate(date.session_date)} · ${date.session_time.slice(0, 5)}${date.free_places ? '' : ' · занято'}`,
+        text: `${option === 'single' ? '📅' : selected.includes(date.id) ? '✅' : '⬜'} ${formatDate(date.session_date)} — ${date.session_time.slice(0, 5)}${date.free_places ? '' : ' · занято'}`,
         callback_data: `${option === 'full' ? 'toggle_full' : 'single_date'}_${date.id}`,
       }]);
     if (lastPage > 0) {
@@ -473,14 +486,17 @@ export class BookingHandler {
       ]);
     }
     if (option === 'full' && selected.length === 4) {
-      rows.push([{ text: 'Продолжить с 4 датами', callback_data: 'full_done' }]);
+      rows.push([{ text: '➡️ Продолжить', callback_data: 'full_done' }]);
     }
-    rows.push([{ text: '← К вариантам', callback_data: 'booking_options_back' }]);
+    rows.push([
+      { text: '🔙 Назад', callback_data: 'booking_options_back' },
+      { text: '❌ Отмена', callback_data: 'booking_cancel' },
+    ]);
     const text = option === 'full'
-      ? `<b>Выбери 4 даты</b>\nВыбрано ${selected.length} из 4.${selected.length ? '\n\n' +
+      ? `📅 <b>Выберите ровно 4 занятия:</b>\n\nВыбрано: <b>${selected.length}/4</b>${selected.length ? '\n\n' +
         dates.filter(date => selected.includes(date.id))
           .map(date => `• ${formatDate(date.session_date)} · ${escapeHtml(date.session_time)}`).join('\n') : ''}`
-      : '<b>На какую дату записать?</b>';
+      : '🎫 <b>Разовое занятие</b>\n\nВыберите дату занятия:';
     const options = { parse_mode: 'HTML' as const, reply_markup: { inline_keyboard: rows } };
     if (edit && session.pickerMessageId) {
       await this.bot.editMessageText(text, {
@@ -527,7 +543,7 @@ export class BookingHandler {
     const dates = await this.getPickerDates(session);
     if (!program || !isProgramOpen(program) || !dates.some(date => date.id === sessionId && date.free_places > 0)) {
       await this.bot.sendMessage(chatId, 'Эта дата уже недоступна. Выбери другую.', {
-        reply_markup: { inline_keyboard: [[{ text: 'К занятиям', callback_data: 'nav_programs' }]] },
+        reply_markup: { inline_keyboard: [[{ text: '💃 Посмотреть программы', callback_data: 'nav_programs' }]] },
       });
       return;
     }

@@ -1,3 +1,4 @@
+import { escapeHtml } from '../utils/formatters';
 import type TelegramBot from 'node-telegram-bot-api';
 import { setTimeout as delay } from 'node:timers/promises';
 import { config } from '../config';
@@ -23,8 +24,8 @@ interface Draft extends Audience {
 
 const menu = {
   inline_keyboard: [
-    [{ text: 'Новая рассылка', callback_data: 'admin_broadcast' }],
-    [{ text: '← Админка', callback_data: 'admin_panel' }],
+    [{ text: '📢 Новая рассылка', callback_data: 'admin_broadcast' }],
+    [{ text: '🏡 В админку', callback_data: 'admin_panel' }],
   ],
 };
 
@@ -59,22 +60,22 @@ export class BroadcastHandler {
       this.draft = undefined;
       const programs = await this.programService.getAllActive().catch(() => null);
       const rows: TelegramBot.InlineKeyboardButton[][] = [
-        [{ text: 'Все, кто запускал бота', callback_data: 'broadcast_all' }],
-        [{ text: 'С подтверждёнными записями', callback_data: 'broadcast_active' }],
         ...(programs ?? []).map(program => [
-          { text: program.title.slice(0, 45), callback_data: `broadcast_program_${program.id}` },
+          { text: `💃 ${program.title.slice(0, 45)}`, callback_data: `broadcast_program_${program.id}` },
         ]),
-        [{ text: '← Админка', callback_data: 'admin_panel' }],
+        [{ text: '📌 Всем активным ученикам', callback_data: 'broadcast_active' }],
+        [{ text: '👥 Всем вообще', callback_data: 'broadcast_all' }],
+        [{ text: '❌ Отмена', callback_data: 'broadcast_cancel' }],
       ];
       await this.bot.sendMessage(chatId, programs === null
-        ? 'Кому отправить сообщение? Список занятий временно недоступен.'
-        : 'Кому отправить сообщение?', { reply_markup: { inline_keyboard: rows } });
+        ? '📢 Кому отправить сообщение? Список занятий временно недоступен.'
+        : '📢 Кому отправить сообщение?', { reply_markup: { inline_keyboard: rows } });
       return;
     }
 
     if (data === 'broadcast_cancel') {
       this.draft = undefined;
-      await this.bot.sendMessage(chatId, 'Рассылка отменена.', { reply_markup: menu });
+      await this.bot.sendMessage(chatId, '❌ Рассылка отменена.', { reply_markup: menu });
       return;
     }
 
@@ -86,7 +87,7 @@ export class BroadcastHandler {
         return;
       }
       if (data === 'broadcast_self') {
-        await this.bot.sendMessage(chatId, preview.text);
+        await this.bot.sendMessage(chatId, preview.text, { parse_mode: 'HTML' });
       } else if (data === 'broadcast_rewrite') {
         this.draft = { segment: draft.segment, label: draft.label, loading: false };
         await this.askForText(chatId, this.draft.label);
@@ -111,14 +112,14 @@ export class BroadcastHandler {
     this.draft = draft;
     if (programId) {
       const program = await this.programService.getById(Number(programId)).catch(() => null);
-      if (program) draft.label = `Участники «${program.title}»`;
+      if (program) draft.label = `Участники «${program.title.slice(0, 100)}»`;
     }
     if (this.draft === draft) await this.askForText(chatId, draft.label);
   }
 
   private async askForText(chatId: number, label: string): Promise<void> {
-    await this.bot.sendMessage(chatId, `Кому: ${label}\n\nПришли текст. Перед отправкой покажу его и число получателей.`, {
-      reply_markup: { inline_keyboard: [[{ text: 'Отмена', callback_data: 'broadcast_cancel' }]] },
+    await this.bot.sendMessage(chatId, `✍️ Текст рассылки\n────────────────\nКому: ${label}\n\n👇 Пиши ниже:`, {
+      reply_markup: { inline_keyboard: [[{ text: '❌ Отмена', callback_data: 'broadcast_cancel' }]] },
     });
   }
 
@@ -140,13 +141,19 @@ export class BroadcastHandler {
         await this.bot.sendMessage(chatId, 'В выбранной группе пока нет получателей.', { reply_markup: menu });
         return true;
       }
-      const text = `Сообщение от Ани\n\n${body}`;
+      const text = `💌 <b>Сообщение от Ани!</b>\n\n${escapeHtml(body)}\n\n` +
+        'Если есть вопросы, пиши в личку 🤗\n\n' +
+        'P.S. Это рассылка через нашего ботика, чтобы я могла оперативно делиться важным с вами 💫';
       const preview = await this.bot.sendMessage(chatId,
-        `Предпросмотр · ${recipients.length} получателей\n${draft.label}\n\n${text}`, {
+        `👀 <b>Предпросмотр рассылки:</b>\n\n${text}\n\n` +
+        `📊 <b>Получатели:</b> ${escapeHtml(draft.label)} (${recipients.length} чел.)\n\nОтправляем сообщение?`, {
+          parse_mode: 'HTML',
           reply_markup: { inline_keyboard: [
-            [{ text: `Отправить · ${recipients.length}`, callback_data: 'broadcast_confirm' }],
-            [{ text: 'Тест себе', callback_data: 'broadcast_self' }, { text: 'Изменить текст', callback_data: 'broadcast_rewrite' }],
-            [{ text: 'Отмена', callback_data: 'broadcast_cancel' }],
+            [
+              { text: `✅ Да, отправить (${recipients.length})`, callback_data: 'broadcast_confirm' },
+              { text: '❌ Отмена', callback_data: 'broadcast_cancel' },
+            ],
+            [{ text: '🧪 Тест себе', callback_data: 'broadcast_self' }, { text: '✏️ Изменить текст', callback_data: 'broadcast_rewrite' }],
           ] },
         });
       draft.preview = { messageId: preview.message_id, recipients, text };
@@ -160,7 +167,7 @@ export class BroadcastHandler {
   }
 
   private async sendAll(chatId: number, preview: Preview): Promise<void> {
-    await this.bot.sendMessage(chatId, `Начинаю рассылку · ${preview.recipients.length} получателей.`).catch(() => undefined);
+    await this.bot.sendMessage(chatId, `🚀 Начинаю рассылку для ${preview.recipients.length} пользователей...`).catch(() => undefined);
     let accepted = 0;
     let blocked = 0;
     let failed = 0;
@@ -169,7 +176,7 @@ export class BroadcastHandler {
       let failure: ReturnType<typeof telegramSendFailure> | undefined;
       for (let attempt = 0; attempt < 2; attempt++) {
         try {
-          await this.bot.sendMessage(recipient, preview.text);
+          await this.bot.sendMessage(recipient, preview.text, { parse_mode: 'HTML' });
           accepted++;
           failure = undefined;
           break;
@@ -187,9 +194,9 @@ export class BroadcastHandler {
       else if (failure) failed++;
       if (index < preview.recipients.length - 1) await this.wait(50);
     }
-    const title = accepted ? 'Рассылка завершена' : 'Telegram не принял ни одного сообщения';
+    const title = accepted ? '✅ Рассылка завершена!' : 'Telegram не принял ни одного сообщения';
     const lines = [
-      title + '.',
+      title,
       `Принято Telegram: ${accepted} из ${preview.recipients.length}.`,
       blocked ? `Чат недоступен для бота: ${blocked}.` : '',
       failed ? `Другие ошибки отправки: ${failed}.` : '',

@@ -30,8 +30,16 @@ export class StartHandler {
       // Сохраняем/получаем пользователя
       await this.userService.getOrCreate(user);
       const userName = escapeHtml(user.first_name || 'танцор');
-      const annaInfo = `Привет, ${userName}! Я <b>${escapeHtml(config.anna.name)}</b>.\n\n` +
-        'Выбери занятие или открой свои записи.';
+      const annaInfo = `👋 <b>Привет, ${userName}!</b> Я ${escapeHtml(config.anna.name)} 💃\n\n` +
+        `<i>${escapeHtml(config.anna.description)}</i>\n\n` +
+        `✨ <b>Этот бот поможет тебе быстро записаться на занятия и ничего не забыть.</b>\n` +
+        `\n` +
+
+        `Здесь ты можешь:\n` +
+        `• записаться на тренировки\n` +
+        `• посмотреть свои записи\n` +
+        `• узнать адрес студии, цены и всю важную информацию\n` +
+        ``;
 
       await this.bot.sendMessage(chatId, annaInfo, {
         parse_mode: 'HTML',
