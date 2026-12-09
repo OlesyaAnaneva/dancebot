@@ -1,6 +1,6 @@
 import TelegramBot from "node-telegram-bot-api";
 import { ProgramService } from "../database/services/ProgramService";
-import { addDuration } from "../utils/formatters";
+import { addDuration, durationOptions, formatDuration } from "../utils/formatters";
 import { generateSessions } from "../utils/scheduleGenerator";
 
 interface ScheduleEntry {
@@ -95,6 +95,7 @@ export class AdminAddProgramHandler {
         reply_markup: {
           inline_keyboard: [
             [{ text: "👥 Группа", callback_data: "add_type_group" }],
+            [{ text: "💃 Класс", callback_data: "add_type_class" }],
             [{ text: "🔥 Интенсив", callback_data: "add_type_intensive" }],
             [{ text: "🎪 Открытая группа", callback_data: "add_type_open_group" }],
             [{ text: "👠 Индивидуальные", callback_data: "add_type_individual" }],
@@ -130,9 +131,9 @@ export class AdminAddProgramHandler {
       {
         reply_markup: {
           inline_keyboard: [
-            [{ text: "1 час", callback_data: "duration_60" }],
-            [{ text: "1,5 часа", callback_data: "duration_90" }],
-            [{ text: "2 часа", callback_data: "duration_120" }],
+            ...Array.from(durationOptions, ([minutes, text]) => [
+              { text, callback_data: `duration_${minutes}` },
+            ]),
             [{ text: "❌ Отмена", callback_data: "add_cancel" }],
           ],
         },
@@ -149,7 +150,7 @@ export class AdminAddProgramHandler {
     // Если интенсив — сразу к описанию
     if (this.drafts[chatId].type === "intensive") {
       this.steps[chatId] = "description";
-      await this.bot.sendMessage(chatId, "📝 Добавь описание интенсива:", {
+      await this.bot.sendMessage(chatId, "📝 Добавь описание занятия:", {
         reply_markup: this.cancelKeyboard(),
       });
       return;
@@ -235,7 +236,7 @@ export class AdminAddProgramHandler {
 
       end.setDate(end.getDate() + (days - 1));
 
-      this.drafts[chatId].end_date = end.toISOString().split("T")[0];
+      this.drafts[chatId].end_date = days === 1 ? isoDate : end.toISOString().split("T")[0];
 
       // красивый вывод дат
       const startLabel = start.toLocaleDateString("ru-RU", {
@@ -252,7 +253,9 @@ export class AdminAddProgramHandler {
 
       await this.bot.sendMessage(
         chatId,
-        `📅 <b>Интенсив на ${days} дней:</b>\n` +
+        days === 1
+          ? `📅 <b>Класс: ${startLabel}</b>\n⏰ Укажи время занятия:`
+          : `📅 <b>Интенсив на ${days} дней:</b>\n` +
         `• Начало: ${startLabel}\n` +
         `• Окончание: ${endLabel}\n\n` +
         `⏰ Теперь укажи время для каждого дня:`,
@@ -326,9 +329,9 @@ export class AdminAddProgramHandler {
       {
         reply_markup: {
           inline_keyboard: [
-            [{ text: "1 час (60 мин)", callback_data: "duration_60" }],
-            [{ text: "1,5 часа (90 мин)", callback_data: "duration_90" }],
-            [{ text: "2 часа (120 мин)", callback_data: "duration_120" }],
+            ...Array.from(durationOptions, ([minutes, text]) => [
+              { text: `${text} (${minutes} мин)`, callback_data: `duration_${minutes}` },
+            ]),
             [{ text: "❌ Отмена", callback_data: "add_cancel" }],
           ],
         },
@@ -417,6 +420,11 @@ export class AdminAddProgramHandler {
 
     // Сохраняем детальную информацию для создания сессий
     this.drafts[chatId].scheduleDetails = this.scheduleDetails[chatId];
+
+    const durations = new Set(this.scheduleDetails[chatId].map(entry => entry.duration));
+    this.drafts[chatId].duration_minutes = durations.size === 1
+      ? this.scheduleDetails[chatId][0].duration
+      : undefined;
 
     // дальше → цена за цикл
     this.steps[chatId] = "price";
@@ -741,15 +749,9 @@ export class AdminAddProgramHandler {
   async showPreview(chatId: number) {
     const draft = this.drafts[chatId];
 
-    // ⏱ Красиво показываем длительность
-    const durationText =
-      draft.duration_minutes === 60
-        ? "1 час"
-        : draft.duration_minutes === 90
-          ? "1,5 часа"
-          : draft.duration_minutes === 120
-            ? "2 часа"
-          : `${draft.duration_minutes} мин`;
+    const durationText = draft.duration_minutes
+      ? formatDuration(draft.duration_minutes)
+      : "по расписанию";
 
     let msg = "";
 
@@ -778,7 +780,7 @@ export class AdminAddProgramHandler {
         `📌 ${draft.description}\n\n` +
         `📅 Старт: <b>${draft.start_date}</b>\n`;
 
-      msg += `📆 <b>Расписание интенсива:</b>\n`;
+      msg += `📆 <b>Расписание:</b>\n`;
       for (let i = 0; i < this.intensiveDays[chatId]; i++) {
         const dayDate = new Date(startDate);
         dayDate.setDate(startDate.getDate() + i);
@@ -1146,19 +1148,23 @@ export class AdminAddProgramHandler {
 
       this.drafts[chatId].duration_minutes = minutes;
 
-      let durationText = `${minutes} мин`;
-
-      if (minutes === 60) durationText = "1 час";
-      if (minutes === 90) durationText = "1,5 часа";
-      if (minutes === 120) durationText = "2 часа";
-
       await this.bot.sendMessage(
         chatId,
-        `✅ Длительность установлена: ${durationText}`
+        `✅ Длительность установлена: ${formatDuration(minutes)}`
       );
 
       // дальше зависит от типа
       const type = this.drafts[chatId].type;
+
+      if (type === "class") {
+        // Разовый класс использует запись на однодневный интенсив.
+        this.drafts[chatId].type = "intensive";
+        this.intensiveDays[chatId] = 1;
+        this.steps[chatId] = "title";
+        return this.bot.sendMessage(chatId, "✏️ Напиши название класса:", {
+          reply_markup: this.cancelKeyboard(),
+        });
+      }
 
       if (type === "intensive") {
         this.steps[chatId] = "intensive_days";
@@ -1430,7 +1436,7 @@ export class AdminAddProgramHandler {
     console.log("⏰ Сохраненные времена:", this.intensiveTimes[chatId]);
 
     // Создаем расписание в виде текста для отображения
-    let scheduleText = "📆 <b>Расписание интенсива:</b>\n";
+    let scheduleText = "📆 <b>Расписание:</b>\n";
     for (let i = 0; i < totalDays; i++) {
       const dayDate = new Date(startDate);
       dayDate.setDate(startDate.getDate() + i);
@@ -1452,7 +1458,7 @@ export class AdminAddProgramHandler {
 
     await this.bot.sendMessage(
       chatId,
-      `${scheduleText}\n💰 Теперь введи цену интенсива:`,
+      `${scheduleText}\n💰 Теперь введи цену занятия:`,
       {
         parse_mode: "HTML",
         reply_markup: this.cancelKeyboard(),

@@ -9,6 +9,17 @@ export function escapeHtml(text: string): string {
     .replace(/'/g, '&#039;');
 }
 
+export const durationOptions = new Map([
+  [60, "1 час"],
+  [90, "1,5 часа"],
+  [120, "2 часа"],
+  [180, "3 часа"],
+]);
+
+export function formatDuration(minutes: number): string {
+  return durationOptions.get(minutes) ?? `${minutes} мин`;
+}
+
 export function formatCurrency(amount: number): string {
   return amount.toLocaleString('ru-RU') + ' ₽';
 }
@@ -128,23 +139,7 @@ export function formatProgram(program: any): string {
     const duration = Number(program.duration_minutes);
 
     if (!isNaN(duration) && duration > 0) {
-      let durationText = '';
-
-      switch (duration) {
-        case 60:
-          durationText = '1 час';
-          break;
-        case 90:
-          durationText = '1,5 часа';
-          break;
-        case 120:
-          durationText = '2 часа';
-          break;
-        default:
-          durationText = `${duration} мин`;
-      }
-
-      message += `\n🕘 <b>Длительность:</b> ${durationText}\n`;
+      message += `\n🕘 <b>Длительность:</b> ${formatDuration(duration)}\n`;
     }
   } else {
     // Для остальных типов показываем дату старта и расписание
