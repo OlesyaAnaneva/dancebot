@@ -1,4 +1,5 @@
-import TelegramBot from 'node-telegram-bot-api';
+import type TelegramBot from 'node-telegram-bot-api';
+import type { TelegramClient } from '../bot/telegramClient';
 import { UserService } from '../database/services/UserService';
 import { ProgramService } from '../database/services/ProgramService'; // ДОБАВИЛИ
 import { config } from '../config';
@@ -10,18 +11,13 @@ import { GuideService } from '../database/services/GuideService';
 export class StartHandler {
 
   constructor(
-    private bot: TelegramBot,
+    private bot: TelegramClient,
     private userService: UserService,
     private programService: ProgramService,
     private guideService: GuideService,
   ) { }
 
   async handleStart(msg: TelegramBot.Message): Promise<void> {
-    Logger.botEvent('COMMAND_START', msg.from?.id, {
-      username: msg.from?.username,
-      chatId: msg.chat.id
-    });
-
     const chatId = msg.chat.id;
     const user = msg.from;
 
@@ -32,25 +28,10 @@ export class StartHandler {
 
     try {
       // Сохраняем/получаем пользователя
-      const dbUser = await this.userService.getOrCreate(user);
-      Logger.info(`Пользователь ${user.id} - ${dbUser ? 'найден в БД' : 'создан новый'}`);
-
+      await this.userService.getOrCreate(user);
       const userName = escapeHtml(user.first_name || 'танцор');
-      const isNewUser = !dbUser?.phone;
-
-      Logger.info(`Новый пользователь? ${isNewUser}`);
-
-      // БОЛЬШЕ ИНФОРМАЦИИ ОБ АНЕ (добавим ключевые преимущества)
-      const annaInfo = `👋 <b>Привет, ${userName}!</b> Я ${escapeHtml(config.anna.name)} 💃\n\n` +
-        `<i>${escapeHtml(config.anna.description)}</i>\n\n` +
-        `✨ <b>Этот бот поможет тебе быстро записаться на занятия и ничего не забыть.</b>\n` +
-        `\n` +
-
-        `Здесь ты можешь:\n` +
-        `• записаться на тренировки\n` +
-        `• посмотреть свои записи\n` +
-        `• узнать адрес студии, цены и всю важную информацию\n` +
-        ``;
+      const annaInfo = `Привет, ${userName}! Я <b>${escapeHtml(config.anna.name)}</b>.\n\n` +
+        'Выбери занятие или открой свои записи.';
 
       await this.bot.sendMessage(chatId, annaInfo, {
         parse_mode: 'HTML',
@@ -531,7 +512,7 @@ ${shoesGuide ? '❓ <b>Нет туфель?</b> Смотри рекоменда�
   async showGuide(chatId: number, guideId: number): Promise<void> {
     try {
       const guide = await this.guideService.getById(guideId);
-      if (!guide) {
+      if (!guide?.is_published) {
         await this.bot.sendMessage(chatId, '❌ Гайд не найден');
         return;
       }

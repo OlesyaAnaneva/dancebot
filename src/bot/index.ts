@@ -1,4 +1,6 @@
-import TelegramBot from 'node-telegram-bot-api';
+import type TelegramBot from 'node-telegram-bot-api';
+import { TelegramClient } from './telegramClient';
+import { isPrivateChat } from '../utils/telegramIdentity';
 import { config } from '../config';
 
 import { CallbackHandler } from '../handlers/callbackHandler';
@@ -20,7 +22,9 @@ import { GuideService } from '../database/services/GuideService';
 import { AdminGuideHandler } from '../handlers/adminGuideHandler';
 
 export class DanceBot {
-  private bot: TelegramBot;
+  private bot: TelegramClient;
+  private adminService = new AdminService();
+  private chatUpdates = new Map<number, Promise<void>>();
   private handlers: {
     start: StartHandler;
     programs: ProgramsHandler;
@@ -32,17 +36,14 @@ export class DanceBot {
   private adminAddProgramHandler: AdminAddProgramHandler;
 
   constructor() {
-    this.bot = new TelegramBot(config.token, {
-      polling: config.isDevelopment,
-      webHook: !config.isDevelopment,
-    });
+    this.bot = new TelegramClient(config.token);
 
     // ✅ Сервисы
     const userService = new UserService();
     const programService = new ProgramService();
     const applicationService = new ApplicationService();
     const bookingService = new BookingService();
-    const adminService = new AdminService();
+    const adminService = this.adminService;
     const guideService = new GuideService();
 
     const notificationService = new NotificationService(this.bot, adminService);
@@ -79,7 +80,8 @@ export class DanceBot {
       this.bot,
       bookingService,
       applicationService,
-      userService
+      userService,
+      programService
     );
 
     this.adminGuideHandler = new AdminGuideHandler(this.bot, guideService, adminService);
@@ -93,6 +95,7 @@ export class DanceBot {
       myBookingsHandler,
       this.adminAddProgramHandler,
       this.adminGuideHandler,
+      adminService,
     );
 
     this.handlers = {
@@ -103,108 +106,64 @@ export class DanceBot {
       callback: callbackHandler,
     };
 
-    this.setupHandlers();
-    
-  }
-  
-  public getBot(): TelegramBot {
-    return this.bot;
   }
 
-  private setupHandlers(): void {
-    // ✅ Команды
-    this.bot.onText(/\/start/, (msg) =>
-      this.handlers.start.handleStart(msg)
-    );
+  async handleUpdate(update: TelegramBot.Update): Promise<void> {
+    const chatId = (update.callback_query?.message ?? update.message)?.chat.id;
+    if (chatId === undefined) return;
 
-    this.bot.onText(/\/programs/, (msg) =>
-      this.handlers.programs.showPrograms(msg.chat.id)
-    );
+    const previous = this.chatUpdates.get(chatId) ?? Promise.resolve();
+    const current = previous.catch(() => undefined).then(() => this.dispatchUpdate(update));
+    this.chatUpdates.set(chatId, current);
+    try {
+      await current;
+    } finally {
+      if (this.chatUpdates.get(chatId) === current) this.chatUpdates.delete(chatId);
+    }
+  }
 
-    this.bot.onText(/\/admin/, (msg) =>
-      this.handlers.admin.showAdminPanel(msg.chat.id, msg.from?.id)
-    );
+  private async dispatchUpdate(update: TelegramBot.Update): Promise<void> {
+    if (update.callback_query) {
+      await this.handlers.callback.handle(update.callback_query);
+      return;
+    }
+    const msg = update.message;
+    if (!msg?.from || !isPrivateChat(msg.chat, msg.from)) return;
 
-    // ✅ Callback кнопки
-    this.bot.on('callback_query', (query) =>
-      this.handlers.callback.handle(query)
-    );
+    const chatId = msg.chat.id;
+    if (!msg.text?.startsWith('/') &&
+      await this.handlers.admin.broadcast.handleText(chatId, msg.from.id, msg.text)) return;
+    if (msg.contact) {
+      await this.handlers.booking.handleContact(chatId, msg.contact, msg.from);
+      return;
+    }
+    const text = msg.text?.trim();
+    if (!text) return;
+    if (/^\/start(?:@\w+)?(?:\s|$)/i.test(text)) {
+      await this.handlers.booking.resetSession(chatId);
+      await this.handlers.start.handleStart(msg);
+      return;
+    }
+    if (/^\/programs(?:@\w+)?(?:\s|$)/i.test(text)) {
+      await this.handlers.programs.showPrograms(chatId);
+      return;
+    }
+    if (/^\/admin(?:@\w+)?(?:\s|$)/i.test(text)) {
+      if (this.adminService.isAdmin(msg.from.id)) this.adminGuideHandler.resetDraft();
+      await this.handlers.admin.showAdminPanel(chatId, msg.from.id);
+      return;
+    }
+    if (text.startsWith('/')) return;
 
-    // ✅ Контакты
-    this.bot.on('contact', (msg) => {
-      if (msg.contact && msg.from) {
-        this.handlers.booking.handleContact(
-          msg.chat.id,
-          msg.contact,
-          msg.from
-        );
-      }
-    });
-
-    // ✅ Текстовые сообщения
-    this.bot.on('message', async (msg) => {
-      if (!msg.text || msg.text.startsWith('/')) return;
-
-      const chatId = msg.chat.id;
-      const text = msg.text;
-      const user = msg.from;
-
-      console.log(`📝 Сообщение от ${user?.id}: "${text}"`);
-
-      try {
-        // ==========================================
-        // ✅ Админ добавляет гайд
-        // ==========================================
-        const handledByGuide = await this.adminGuideHandler.handleGuideInput(chatId, text);
-        if (handledByGuide) {
-          console.log("📚 Гайд ввод обработан");
-          return;
-        }
-
-        // ==========================================
-        // ✅ Админ добавляет ссылки в гайд (если мы в режиме добавления ссылок)
-        // ==========================================
-        if (this.adminGuideHandler.isAddingLinksMode()) {
-          await this.adminGuideHandler.handleGuideLinks(chatId, text);
-          return;
-        }
-
-        // ==========================================
-        // ✅ Админ добавляет занятие
-        // ==========================================
-        const handledByAdmin = await this.adminAddProgramHandler.handleText(chatId, text);
-        if (handledByAdmin) {
-          console.log("🛠 Админский ввод обработан");
-          return;
-        }
-
-        // ==========================================
-        // 📢 Админ делает рассылку
-        // ==========================================
-        if (this.handlers.admin.isInBroadcastMode()) {
-          const handled = await this.handlers.admin.handleBroadcastMessage(chatId, text);
-          if (handled) return;
-        }
-
-        // ==========================================
-        // Обычный пользовательский booking flow
-        // ==========================================
-        await this.handlers.booking.handleMessage(chatId, text, user);
-
-      } catch (error) {
-        console.error('Ошибка обработки сообщения:', error);
-        await this.bot.sendMessage(chatId, '❌ Произошла ошибка. Попробуйте позже.');
-      }
-    });
-
-    // Ошибки
-    this.bot.on('polling_error', (error) => {
-      console.error('Polling error:', error.message);
-    });
+    if (this.adminService.isAdmin(msg.from.id)) {
+      if (await this.adminGuideHandler.handleGuideInput(chatId, text)) return;
+      if (await this.adminAddProgramHandler.handleText(chatId, text)) return;
+    }
+    await this.handlers.booking.handleMessage(chatId, text, msg.from);
   }
 
   start(): void {
-    console.log('🚀 Бот запущен');
+    if (config.mode === 'polling') void this.bot.poll(update => this.handleUpdate(update));
   }
 }
 

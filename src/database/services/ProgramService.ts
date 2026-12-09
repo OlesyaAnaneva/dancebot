@@ -1,15 +1,26 @@
 import { supabase } from '../supabase';
 import { Program } from '../models/Program';
+import { studioDate } from '../../utils/bookingRules';
+
+export interface AvailableSession {
+  id: number;
+  session_date: string;
+  session_time: string;
+  free_places: number;
+}
 
 export class ProgramService {
   async getAllActive(): Promise<Program[]> {
-    const { data } = await supabase
+    const { data, error } = await supabase
       .from("programs")
       .select("*")
-      .neq("status", "deleted")
-      .order("start_date", { ascending: true });
+      .eq("status", "active")
+      .or(`end_date.is.null,end_date.gte.${studioDate()}`)
+      .order("start_date", { ascending: true })
+      .order("id");
 
-    return data as Program[] || [];
+    if (error) throw error;
+    return (data ?? []) as Program[];
   }
 
 
@@ -34,89 +45,19 @@ export class ProgramService {
     return data as Program[] || [];
   }
 
-  async incrementParticipants(programId: number): Promise<void> {
-    const program = await this.getById(programId);
-    if (!program) return;
-
-    const newCount = Math.min(
-      program.current_participants + 1,
-      program.max_participants
-    );
-
-    await supabase
-      .from('programs')
-      .update({
-        current_participants: newCount,
-        updated_at: new Date().toISOString()
-      })
-      .eq('id', programId);
-  }
-
-  async decrementParticipants(programId: number): Promise<void> {
-    const program = await this.getById(programId);
-    if (!program) return;
-
-    const newCount = Math.max(program.current_participants - 1, 0);
-
-    await supabase
-      .from('programs')
-      .update({
-        current_participants: newCount,
-        updated_at: new Date().toISOString()
-      })
-      .eq('id', programId);
-  }
-
-  async createProgram(program: any) {
-
-    // ✅ Удаляем undefined поля
-    const cleanPayload: any = {};
-
-    for (const key in program) {
-      if (program[key] !== undefined) {
-        cleanPayload[key] = program[key];
-      }
-    }
-
-    console.log("📦 createProgram payload:", cleanPayload);
-
-    const { data, error } = await supabase
-      .from("programs")
-      .insert(cleanPayload)
-      .select()
-      .single();
-
-    if (error) {
-      console.error("createProgram error:", error);
-      throw error;
-    }
-
+  async createProgram(program: object, sessions: { date: string; time: string }[]) {
+    const { data, error } = await supabase.rpc('dancebot_create_program', {
+      p_program: program,
+      p_sessions: sessions.map(session => ({ session_date: session.date, session_time: session.time })),
+    });
+    if (error) throw new Error('Could not save program and schedule');
     return data;
   }
 
-  async deleteProgram(id: number) {
-    console.log("🗑 Soft delete program:", id);
-
-    const { data, error } = await supabase
-      .from("programs")
-      .update({
-        status: "deleted",
-        updated_at: new Date().toISOString()
-      })
-      .eq("id", id)
-      .select(); // 🔥 ВАЖНО
-
-    if (error) {
-      console.error("DELETE ERROR:", error);
-      throw error;
-    }
-
-    if (!data || data.length === 0) {
-      console.warn("⚠️ Программа не найдена или не обновилась:", id);
-      throw new Error("Program not updated");
-    }
-
-    console.log("✅ Program soft-deleted реально:", data);
+  async deleteProgram(id: number): Promise<boolean> {
+    const { data, error } = await supabase.rpc('dancebot_archive_program', { p_program_id: id });
+    if (error) throw error;
+    return data === true;
   }
 
   async getSessions(programId: number) {
@@ -134,20 +75,18 @@ export class ProgramService {
     return data;
   }
 
-  async createSessions(programId: number, sessions: any[]) {
-    const { error } = await supabase
-      .from("program_sessions")
-      .insert(
-        sessions.map((s) => ({
-          program_id: programId,
-          session_date: s.date,
-          session_time: s.time,
-        }))
-      );
+  async getAvailablePlaces(programId: number): Promise<number> {
+    const { data, error } = await supabase.rpc('dancebot_available_places', {
+      p_program_id: programId, p_session_id: null, p_ignore_application: null,
+    });
+    if (error) throw error;
+    return data ?? 0;
+  }
 
-    if (error) {
-      console.error("createSessions error:", error);
-    }
+  async getSessionAvailability(programId: number): Promise<AvailableSession[]> {
+    const { data, error } = await supabase.rpc('dancebot_session_availability', { p_program_id: programId });
+    if (error) throw error;
+    return data ?? [];
   }
 
   async getUpcomingSessions() {

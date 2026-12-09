@@ -1,44 +1,31 @@
 import { supabase } from '../supabase';
 import { config } from '../../config';
+import { isTelegramId } from '../../utils/telegramIdentity';
+
+async function collectRows<T extends { id: number | string }>(
+  load: (after: number) => PromiseLike<{ data: T[] | null; error: unknown }>,
+): Promise<T[]> {
+  const rows: T[] = [];
+  let after = 0;
+  for (;;) {
+    const { data, error } = await load(after);
+    if (error) throw error;
+    if (!data?.length) return rows;
+    const next = Number(data[data.length - 1].id);
+    if (!Number.isSafeInteger(next) || next <= after) throw new Error('Invalid broadcast audience page');
+    rows.push(...data);
+    after = next;
+  }
+}
 
 export class AdminService {
-  async isAdmin(telegramId: number): Promise<boolean> {
-    // Временный доступ для разработки
-    // if (config.isDevelopment && telegramId === 1020277992) {
-    //   return true;
-    // }
-
-    // // Проверка в базе
-    // const { data } = await supabase
-    //   .from('admins')
-    //   .select('*')
-    //   .eq('telegram_id', telegramId)
-    //   .eq('is_active', true)
-    //   .single();
-
-    // return !!data;
-    return true;
+  isAdmin(telegramId: number): boolean {
+    return isTelegramId(telegramId) && telegramId === Number(config.annaTelegramId);
   }
 
   async getAdminIds(): Promise<number[]> {
-    const { data } = await supabase
-      .from('admins')
-      .select('telegram_id')
-      .eq('is_active', true);
-
-    return data?.map(a => a.telegram_id) || [];
-  }
-
-  async addAdmin(telegramId: number): Promise<void> {
-    await supabase
-      .from('admins')
-      .upsert({
-        telegram_id: telegramId,
-        is_active: true,
-        updated_at: new Date().toISOString()
-      }, {
-        onConflict: 'telegram_id'
-      });
+    const id = Number(config.annaTelegramId);
+    return this.isAdmin(id) ? [id] : [];
   }
 
   async getAllUsers() {
@@ -48,55 +35,32 @@ export class AdminService {
 
     return data || [];
   }
-  async getUsersBySegment(segment: string) {
-
-    // 👥 всем вообще
-    if (segment === "all") {
-      const { data } = await supabase
-        .from("users")
-        .select("*");
-
-      return data || [];
-    }
-
-    // 📌 активные ученики
-    if (segment === "active") {
-      const { data } = await supabase
-        .from("bookings")
-        .select("users(*)")
-        .eq("status", "confirmed");
-
-      const unique = new Map<number, any>();
-
-      (data || []).forEach((b: any) => {
-        const u = b.users;
-        if (u?.telegram_id) {
-          unique.set(u.telegram_id, u);
-        }
+  async getUsersBySegment(segment: string): Promise<number[]> {
+    let users: { id: number | string; telegram_id: number | string | null }[];
+    if (segment === 'all') {
+      users = await collectRows(after => supabase.from('users').select('id, telegram_id')
+        .gt('id', after).order('id').limit(500));
+    } else {
+      const program = /^program_([1-9]\d*)$/.exec(segment);
+      if (segment !== 'active' && (!program || !Number.isSafeInteger(Number(program[1])))) return [];
+      const bookings = await collectRows<{ id: number | string; user_id: number | string | null }>(after => {
+        let query = supabase.from('bookings').select('id, user_id')
+          .eq('status', 'confirmed').gt('id', after).order('id').limit(500);
+        if (program) query = query.eq('program_id', Number(program[1]));
+        return query;
       });
-
-      return Array.from(unique.values());
+      const ids = [...new Set(bookings.map(row => Number(row.user_id))
+        .filter(id => Number.isSafeInteger(id) && id > 0))];
+      users = [];
+      for (let i = 0; i < ids.length; i += 100) {
+        const batch = ids.slice(i, i + 100);
+        users.push(...await collectRows(after => supabase.from('users').select('id, telegram_id')
+          .in('id', batch).gt('id', after).order('id').limit(100)));
+      }
     }
-
-    // 💃 конкретная программа
-    if (segment.startsWith("program_")) {
-      const programId = Number(segment.replace("program_", ""));
-
-      const { data, error } = await supabase
-        .from("bookings")
-        .select("users(telegram_id, first_name)")
-        .eq("program_id", programId)
-        .eq("status", "confirmed");
-
-      if (error) return [];
-
-      return data.map((b: any) => b.users).filter(Boolean);
-    }
-
-
-    return [];
+    return [...new Set(users.map(row => Number(row.telegram_id))
+      .filter(id => Number.isSafeInteger(id) && id > 0))];
   }
-
 
   // async getUsersBySegment(segment: string): Promise<any[]> {
   //   try {

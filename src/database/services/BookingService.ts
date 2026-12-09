@@ -1,128 +1,13 @@
 import { supabase } from '../supabase';
 import { Booking, BookingWithRelations } from '../models/Booking';
-import { Application } from '../models/Application';
 
 export class BookingService {
-  private static bookingColumnsCache: Set<string> | null = null;
-
-
-  async createFromApplication(application: Application): Promise<Booking | null> {
-    // Build initial payload
-    const payload: Record<string, any> = {
-      application_id: application.id,
-      program_id: application.program_id,
-      user_id: application.user_id || 0,
-      user_name: application.user_name,
-      user_phone: application.user_phone,
-      amount: application.amount,
-      session_id: application.session_id || null,
-
-      status: "confirmed",        // ✅
-      payment_status: "paid",     // ✅
-
-      created_at: new Date().toISOString(),
-      updated_at: new Date().toISOString()
-    };
-
-
-    // Try to fetch actual column names for the bookings table and filter payload
-    try {
-      const { data: cols, error: colsErr } = await supabase
-        .from('information_schema.columns')
-        .select('column_name')
-        .eq('table_name', 'bookings');
-
-      if (!colsErr && Array.isArray(cols) && cols.length > 0) {
-        const allowed = new Set((cols as any[]).map(c => c.column_name));
-        for (const key of Object.keys({ ...payload })) {
-          if (!allowed.has(key)) {
-            console.warn(`BookingService.createFromApplication: removing unsupported column from payload: ${key}`);
-            delete payload[key];
-          }
-        }
-      } else if (colsErr) {
-        console.warn('BookingService.createFromApplication: could not fetch table columns, will fallback to robust retry', colsErr);
-      }
-    } catch (e) {
-      console.warn('BookingService.createFromApplication: error fetching table columns, will fallback to robust retry', e);
-    }
-
-    // Now attempt insert; if it still fails due to a missing-column PGRST204, fall back
-    // to removing the offending key and retrying a few times.
-    let attempts = 0;
-    const maxAttempts = Object.keys(payload).length + 3;
-
-    while (attempts < maxAttempts) {
-      attempts += 1;
-      const { data: booking, error } = await supabase
-        .from('bookings')
-        .insert(payload)
-        .select()
-        .single();
-
-      if (!error && booking) {
-
-        // ✅ если это абонемент → прикрепляем занятия
-        const sessionIds = (application as any).session_ids;
-
-        if (sessionIds && Array.isArray(sessionIds) && sessionIds.length > 0) {
-
-          console.log("📌 attachSelectedSessions:", sessionIds);
-
-          await this.attachSelectedSessions(
-            booking.id,
-            sessionIds.map((id) => Number(id))
-          );
-
-          console.log("✅ booking_sessions заполнены");
-        }
-
-        return booking;
-      }
-
-
-
-
-
-      if (error) {
-        console.error('BookingService.createFromApplication: insert error', error);
-
-        const msg: string = (error.message || '').toString();
-
-        // Detect unique constraint / duplicate booking (Postgres 23505 or textual hints)
-        if (error.code === '23505' || /duplicate key|unique constraint|uniq_user_program_paid_booking|already exists/i.test(msg)) {
-          console.warn('BookingService.createFromApplication: detected duplicate booking error');
-          throw new Error('duplicate_booking');
-        }
-
-        const m = msg.match(/Could not find the '([^']+)' column/);
-        if (m && m[1] && payload.hasOwnProperty(m[1])) {
-          const col = m[1];
-          console.warn(`BookingService.createFromApplication: ${col} column missing, retrying without it`);
-          delete payload[col];
-          continue;
-        }
-
-        return null;
-      }
-
-      // ✅ если это абонемент → прикрепляем занятия
-      // const { data: sessions } = await supabase
-      //   .from("application_sessions")
-      //   .select("session_id")
-      //   .eq("application_id", application.id);
-
-      // if (sessions?.length) {
-      //   await this.attachSelectedSessions(
-      //     booking.id,
-      //     sessions.map(s => s.session_id)
-      //   );
-      // }
-
-    }
-
-    console.error('BookingService.createFromApplication: failed to insert booking after retries');
-    return null;
+  async confirmPayment(applicationId: number): Promise<Booking | null> {
+    const { data, error } = await supabase.rpc('dancebot_confirm_payment', {
+      p_application_id: applicationId,
+    });
+    if (error) throw error;
+    return data as Booking | null;
   }
 
   async getAll(): Promise<BookingWithRelations[]> {
@@ -291,41 +176,17 @@ export class BookingService {
       .eq('id', bookingId);
   }
 
-//   async getByUserId(userId: number) {
-//     const { data } = await supabase
-//       .from("bookings")
-//       .select(`
-//   *,
-//   programs:programs!inner(id,title,type,schedule),
-//   users:users(id,telegram_id,first_name,last_name)
-// `)
-//       .eq("user_id", userId)
-//       .eq("status", "confirmed");
-
-//     return data || [];
-//   }
-
-  async getByUserId(userId: number) {
+  async getByUserId(userId: number, page: number, pageSize: number): Promise<BookingWithRelations[]> {
     const { data, error } = await supabase
-      .from("bookings")
-      .select(`
-      *,
-      programs:programs!inner(*),
-      users:users(*)
-    `)
-      .eq("user_id", userId)
-      .eq("status", "confirmed");
-
-    if (error) {
-      console.error("BookingService.getByUserId error:", error);
-      return [];
-    }
-
-    // Оставляем только те бронирования, у которых программа активна
-    const activeBookings = (data || []).filter(b => b.programs?.status === 'active');
-    return activeBookings;
+      .from('bookings')
+      .select('*, programs:programs!inner(id, title, type, schedule, status, group_link)')
+      .eq('user_id', userId)
+      .in('status', ['confirmed', 'paid'])
+      .order('id', { ascending: false })
+      .range(page * pageSize, (page + 1) * pageSize);
+    if (error) throw error;
+    return (data ?? []) as BookingWithRelations[];
   }
-
 
   async getConfirmedByUser(userId: number) {
     const { data } = await supabase
@@ -341,27 +202,6 @@ export class BookingService {
     return data || [];
   }
 
-  async attachSelectedSessions(bookingId: number, sessionIds: number[]) {
-    if (!sessionIds?.length) return;
-
-    const uniqueIds = Array.from(new Set(sessionIds));
-
-    const inserts = uniqueIds.map(id => ({
-      booking_id: bookingId,
-      session_id: id,
-    }));
-
-    const { error } = await supabase
-      .from("booking_sessions")
-      .insert(inserts);
-
-    if (error) {
-      console.error("❌ attachSelectedSessions error:", error);
-      throw error;
-    }
-  }
-
-
   async getBookingSessions(bookingId: number) {
     const { data, error } = await supabase
       .from("booking_sessions")
@@ -373,23 +213,6 @@ export class BookingService {
   }
 
 
-  async countParticipantsForSession(sessionId: number): Promise<number> {
-    // 1) Разовые записи
-    const { count: singleCount } = await supabase
-      .from("bookings")
-      .select("*", { count: "exact", head: true })
-      .eq("session_id", sessionId)
-      .eq("status", "confirmed");
-
-    // 2) Абонементы (booking_sessions)
-    const { count: fullCount } = await supabase
-      .from("booking_sessions")
-      .select("*", { count: "exact", head: true })
-      .eq("session_id", sessionId);
-
-    return (singleCount || 0) + (fullCount || 0);
-  }
-
   // Проверка, есть ли у пользователя уже активная запись на эту программу
   async hasActiveBooking(userId: number, programId: number): Promise<boolean> {
     const { data, error } = await supabase
@@ -400,10 +223,7 @@ export class BookingService {
       .in('status', ['confirmed', 'paid']) // Проверяем только активные статусы
       .limit(1);
 
-    if (error) {
-      console.error('hasActiveBooking error:', error);
-      return false; // В случае ошибки БД не блокируем запись, чтобы не ломать UX
-    }
+    if (error) throw error;
 
     return !!data && data.length > 0;
   }

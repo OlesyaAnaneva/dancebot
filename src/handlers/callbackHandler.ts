@@ -1,4 +1,5 @@
-import TelegramBot from 'node-telegram-bot-api';
+import type TelegramBot from 'node-telegram-bot-api';
+import type { TelegramClient } from '../bot/telegramClient';
 import { AdminHandler } from './adminHandler';
 import { BookingHandler } from './bookingHandler';
 import { ProgramsHandler } from './programsHandler';
@@ -8,10 +9,16 @@ import { AdminAddProgramHandler } from './adminAddProgramHandler';
 import { MyBookingsHandler } from './myBookingsHandler';
 import { AdminGuideHandler } from './adminGuideHandler';
 import { config } from '../config';
+import { AdminService } from '../database/services/AdminService';
+import { isPrivateChat, isTelegramId } from '../utils/telegramIdentity';
+import { parsePage } from '../utils/bookingRules';
+import { generateMainKeyboard } from '../utils/keyboards';
+
+const adminAction = /^(?:admin_|broadcast_|guide_category_|guide_links_done$|add_|ind_|duration_|day_|time_|schedule_|intensive_days_|individual|int_time_|group_link_skip$)/;
 
 export class CallbackHandler {
   constructor(
-    private bot: TelegramBot,
+    private bot: TelegramClient,
     private adminHandler: AdminHandler,
     private bookingHandler: BookingHandler,
     private programsHandler: ProgramsHandler,
@@ -19,63 +26,53 @@ export class CallbackHandler {
     private myBookingsHandler: MyBookingsHandler,
     private adminAddProgramHandler: AdminAddProgramHandler,
     private adminGuideHandler: AdminGuideHandler,
+    private adminService: AdminService,
   ) { }
 
   async handle(query: TelegramBot.CallbackQuery): Promise<void> {
-    console.log(`🔄 Callback получен: ${query.data} от пользователя ${query.from?.id}`);
-
-    await this.bot.answerCallbackQuery(query.id);
-
-    // if (!query.data || !query.message) {
-    //   console.log('⚠️ Callback без данных или сообщения');
-    //   await this.bot.answerCallbackQuery(query.id);
-    //   return;
-    // }
-
-    if (!query.data || !query.message) {
-      console.log('⚠️ Callback без данных или сообщения');
-      return;
-    }
-
-    const chatId = query.message?.chat.id;
-    const data = query.data;
-    const user = query.from;
-
-    if (!chatId || !user) {
-      Logger.error('Callback received without chatId or userId', {
-        queryId: query.id,
-        message: query.message,
-        from: query.from
-      });
-      return;
-    }
+    const { id, data, message, from: user } = query;
+    const allowed = Boolean(data && message && isPrivateChat(message.chat, user));
+    const forbidden = allowed && adminAction.test(data!) && !this.adminService.isAdmin(user.id);
+    await this.bot.answerCallbackQuery(id, forbidden ? { text: '⛔ Нет доступа' } : undefined).catch(() => undefined);
+    if (!data || !message || !allowed || forbidden) return;
+    const chatId = message.chat.id;
 
     try {
-      // Админские действия
-      // if (data.startsWith('guide_')) {
-      //   const guideId = parseInt(data.replace('guide_', ''));
-      //   if (!isNaN(guideId)) {
-      //     await this.startHandler.showGuide(chatId, guideId);
-      //   }
-      //   return;
-      // }
+      const payment = /^payment_(open|report|cancel|release)_(\d+)$/.exec(data);
+      if (payment && isTelegramId(Number(payment[2]))) {
+        await this.bookingHandler.handleReservation(chatId, Number(payment[2]),
+          payment[1] as 'open' | 'report' | 'cancel' | 'release');
+        return;
+      }
+      const myPage = /^mine_(bookings|applications)_(\d+)$/.exec(data);
+      const myPageNumber = myPage && parsePage(myPage[2]);
+      if (myPage && myPageNumber !== null && myPageNumber !== undefined) {
+        await this.myBookingsHandler.showMyBookings(chatId, user.id,
+          myPage[1] as 'bookings' | 'applications', myPageNumber, message.message_id);
+        return;
+      }
+      const catalog = /^catalog_(all|group|open_group|intensive|individual)_(\d+)$/.exec(data);
+      const catalogPage = catalog && parsePage(catalog[2]);
+      if (catalog && catalogPage !== null && catalogPage !== undefined) {
+        await this.programsHandler.showPrograms(chatId, catalog[1], catalogPage, message.message_id);
+        return;
+      }
+      const datePage = /^booking_dates_(\d+)$/.exec(data);
+      const datePageNumber = datePage && parsePage(datePage[1]);
+      if (datePage && datePageNumber !== null && datePageNumber !== undefined) {
+        await this.bookingHandler.changeDatePage(chatId, datePageNumber, message.message_id);
+        return;
+      }
+      if (data === 'booking_phone_saved' || data === 'booking_phone_new') {
+        await this.bookingHandler.useSavedPhone(chatId, message.message_id, data === 'booking_phone_saved');
+        return;
+      }
+      if (data === 'booking_options_back') {
+        await this.bookingHandler.backToOptions(chatId, message.message_id);
+        return;
+      }
 
-      // // Админские гайды
-      // if (data.startsWith('admin_guide_')) {
-      //   await this.adminGuideHandler.handleCallback(query);
-      //   return;
-      // }
-
-      // ========== ВСЕ ГАЙДЫ - ПЕРВЫЙ ПРИОРИТЕТ ==========
-      // if (data.startsWith('guide_') || data.startsWith('admin_guide_')) {
-      //   console.log('📚 Guide callback intercepted:', data);
-      //   await this.adminGuideHandler.handleCallback(query);
-      //   return;
-      // }
-      // ========== ГАЙДЫ ==========
-      // Админские гайды (создание, выбор категории и т.п.)
       if (data.startsWith('admin_guide_') || data.startsWith('guide_category_') || data === 'guide_links_done') {
-        console.log('📚 Admin guide callback:', data);
         await this.adminGuideHandler.handleCallback(query);
         return;
       }
@@ -98,25 +95,21 @@ export class CallbackHandler {
         return;
       }
 
-      // ========== РАССЫЛКА ==========
-      if (data === "broadcast_all" || data === "broadcast_active" || data.startsWith("broadcast_program_")) {
-        console.log('📢 Broadcast callback:', data);
-        if (data === "broadcast_all") {
-          await this.adminHandler.handleSegmentSelection(chatId, 'all', user.id);
-        } else if (data === "broadcast_active") {
-          await this.adminHandler.handleSegmentSelection(chatId, 'active', user.id);
-        } else if (data.startsWith("broadcast_program_")) {
-          const programId = Number(data.replace("broadcast_program_", ""));
-          await this.adminHandler.handleSegmentSelection(chatId, `program_${programId}`, user.id);
+      if (data === 'admin_broadcast' || data.startsWith('broadcast_')) {
+        if (query.message?.chat.type === 'private') {
+          await this.adminHandler.broadcast.handleCallback(chatId, query.from.id, data, query.message.message_id);
         }
         return;
       }
 
-      if (/^admin_delete_\d+$/.test(data)) {
-        const id = parseInt(data.replace("admin_delete_", ""));
-        const userId = query.from.id;
-
-        await this.adminHandler.deleteProgramById(chatId, id, userId);
+      const archive = /^admin_(delete|remove)_(\d+)$/.exec(data);
+      if (archive && isTelegramId(Number(archive[2]))) {
+        const programId = Number(archive[2]);
+        if (archive[1] === 'delete') {
+          await this.adminHandler.confirmHideProgram(chatId, programId, user.id, message.message_id);
+        } else {
+          await this.adminHandler.deleteProgramById(chatId, programId, user.id, message.message_id);
+        }
         return;
       }
 
@@ -125,45 +118,15 @@ export class CallbackHandler {
         return;
       }
 
-      if (data === "broadcast_confirm") {
-        await this.adminHandler.confirmBroadcast(chatId, query.from.id);
-        return;
-      }
-
-      if (data === "broadcast_cancel") {
-        await this.adminHandler.cancelBroadcast(chatId, query.from.id);
-        return;
-      }
-      // 💃 Выбор конкретной активности для рассылки
-      if (data.startsWith("broadcast_program_")) {
-        const programId = Number(data.replace("broadcast_program_", ""));
-
-        await this.adminHandler.startBroadcastForProgram(chatId, programId, query.from.id);
-
-        return;
-      }
-
-
-      // if (data.startsWith('broadcast_segment_')) {
-      //   const segment = data.replace('broadcast_segment_', '');
-      //   await this.adminHandler.handleSegmentSelection(chatId, segment, user.id);
-      //   return;
-      // }
-
       // Пропустить заметки
       if (data === 'notes_skip') {
-        await this.bookingHandler.handleNotes(chatId, 'нет');
+        await this.bookingHandler.handleNotes(chatId, 'нет', message.message_id);
         // await this.bot.answerCallbackQuery(query.id);
         return;
       }
 
 
       if (data.startsWith('admin_')) {
-        await this.handleAdminCallback(chatId, data, query);
-        return;
-      }
-
-      if (data.startsWith("add_type_") || data === "add_confirm") {
         await this.handleAdminCallback(chatId, data, query);
         return;
       }
@@ -177,33 +140,19 @@ export class CallbackHandler {
 
       if (data.startsWith("single_date_")) {
         const sessionId = Number(data.replace("single_date_", ""));
-        await this.bookingHandler.selectSingleLessonDate(chatId, sessionId);
+        await this.bookingHandler.selectSingleLessonDate(chatId, sessionId, message.message_id);
         return;
       }
 
 
       if (data.startsWith("toggle_full_")) {
         const sessionId = Number(data.replace("toggle_full_", ""));
-        await this.bookingHandler.toggleFullSession(chatId, sessionId);
+        await this.bookingHandler.toggleFullSession(chatId, sessionId, message.message_id);
         return;
       }
 
       if (data === "full_done") {
-        await this.bookingHandler.finishFullBooking(chatId);
-        return;
-      }
-
-
-
-      if (data.startsWith("option_full_")) {
-        const programId = Number(data.split("_")[2]);
-
-        await this.bookingHandler.selectOpenGroupOption(
-          chatId,
-          "full",
-          programId,
-          user
-        );
+        await this.bookingHandler.finishFullBooking(chatId, message.message_id);
         return;
       }
 
@@ -216,7 +165,8 @@ export class CallbackHandler {
         data.startsWith("schedule_") ||
         data.startsWith("intensive_days_") ||
         data.startsWith("individual") ||
-        data.startsWith("int_time_")
+        data.startsWith("int_time_") ||
+        data === "group_link_skip"
       ) {
         await this.adminAddProgramHandler.handleCallback(chatId, data);
         return;
@@ -233,8 +183,8 @@ export class CallbackHandler {
 
       // Запись на программу
       if (data.startsWith('book_')) {
-        const programId = parseInt(data.replace('book_', ''));
-        await this.bookingHandler.startBooking(chatId, programId, query.from);
+        const programId = Number(data.slice('book_'.length));
+        if (isTelegramId(programId)) await this.bookingHandler.startBooking(chatId, programId, query.from);
         // await this.bot.answerCallbackQuery(query.id);
         return;
       }
@@ -253,26 +203,11 @@ export class CallbackHandler {
       //   return;
       // }
 
-      if (data.startsWith("option_")) {
-        const parts = data.split("_");
-        const option = parts[1]; // single или full
-        const programId = Number(parts[2]);
-
-        await this.bookingHandler.selectOpenGroupOption(
-          chatId,
-          option as "single" | "full",
-          programId,
-          query.from
-        );
-
+      const option = /^option_(single|full)_(\d+)$/.exec(data);
+      if (option && isTelegramId(Number(option[2]))) {
+        await this.bookingHandler.selectOpenGroupOption(chatId, option[1] as 'single' | 'full', Number(option[2]), message.message_id);
         return;
       }
-
-      // // ✅ Мои занятия (пользователь)
-      // if (data === "nav_schedule") {
-      //   await this.myBookingsHandler.showMyBookings(chatId, query.from.id);
-      //   return;
-      // }
 
       // 📅 Мои занятия
       if (data === "nav_my_bookings") {
@@ -299,11 +234,11 @@ export class CallbackHandler {
         const programTypeOrId = data.replace('program_', '');
 
         // Проверяем, это ID программы или тип?
-        const programId = parseInt(programTypeOrId);
+        const programId = Number(programTypeOrId);
 
-        if (!isNaN(programId)) {
+        if (isTelegramId(programId)) {
           // Это конкретный ID программы
-          await this.programsHandler.showProgramDetails(chatId, programId);
+          await this.programsHandler.showProgramDetails(chatId, programId, message.message_id);
         } else {
           // Это тип программы (group, intensive, open_group, individual)
           await this.showProgramsByType(chatId, programTypeOrId);
@@ -321,37 +256,68 @@ export class CallbackHandler {
       }
 
       if (data === 'booking_cancel') {
-        await this.bookingHandler.cancelBooking(chatId);
+        await this.bookingHandler.cancelBooking(chatId, message.message_id);
         // await this.bot.answerCallbackQuery(query.id);
         return;
       }
 
-      // Способ оплаты
-      if (data.startsWith('payment_')) {
-        const method = data.replace('payment_', '');
-        await this.bookingHandler.handlePaymentMethod(chatId, method);
-        // await this.bot.answerCallbackQuery(query.id);
+      if (data === 'ask_anna') {
+        await this.startHandler.handleNavigation(chatId, 'contacts');
         return;
       }
-
-      // await this.bot.answerCallbackQuery(query.id);
-      console.log(`✅ Callback обработан: ${data}`);
-
+      if (data.startsWith('type_')) {
+        const format = data.slice(5).replace(/_header$/, '');
+        await this.programsHandler.showProgramsByType(chatId, format === 'open' ? 'open_group' : format);
+        return;
+      }
+      await this.bot.sendMessage(chatId, 'Этот раздел изменился. Открой нужное действие из меню.', {
+        reply_markup: generateMainKeyboard(),
+      });
     } catch (error) {
-      console.error(`❌ Ошибка обработки callback ${data}:`, error);
-      await this.bot.answerCallbackQuery(query.id, { text: '❌ Ошибка' });
+      console.error('Callback action failed');
+      await this.bot.sendMessage(chatId, '❌ Не удалось выполнить действие. Попробуйте ещё раз.');
     }
   }
 
   private async handleAdminCallback(chatId: number, data: string, query: TelegramBot.CallbackQuery): Promise<void> {
-    const userId = query.from?.id;
+    const userId = query.from.id;
+
+    const messageId = query.message?.message_id;
+    const queue = /^admin_queue_(\d+)$/.exec(data);
+    const page = queue && parsePage(queue[1]);
+    if (queue && page !== null && page !== undefined) {
+      await this.adminHandler.showApplications(chatId, userId, page, messageId);
+      return;
+    }
+    const application = /^admin_(application|confirm|reject|verify|decline)_(\d+)$/.exec(data);
+    const applicationId = application && Number(application[2]);
+    if (application && isTelegramId(applicationId)) {
+      switch (application[1]) {
+        case 'application':
+          await this.adminHandler.showApplication(chatId, userId, applicationId, 'view', messageId);
+          return;
+        case 'confirm':
+          await this.adminHandler.showApplication(chatId, userId, applicationId, 'verify', messageId);
+          return;
+        case 'reject':
+          await this.adminHandler.showApplication(chatId, userId, applicationId, 'decline', messageId);
+          return;
+        case 'verify':
+          await this.adminHandler.confirmPayment(applicationId, userId, messageId);
+          return;
+        case 'decline':
+          await this.adminHandler.rejectApplication(applicationId, userId, messageId);
+          return;
+      }
+    }
 
     switch (data) {
       case 'admin_panel':
+        this.adminGuideHandler.resetDraft();
         await this.adminHandler.showAdminPanel(chatId, userId);
         break;
       case 'admin_applications':
-        await this.adminHandler.showApplications(chatId, userId);
+        await this.adminHandler.showApplications(chatId, userId, 0, messageId);
         break;
       case 'admin_bookings':
         await this.adminHandler.showBookings(chatId, userId);
@@ -365,7 +331,7 @@ export class CallbackHandler {
         break;
       case 'admin_confirm_payment':
         // Legacy / batch confirm button — show applications list for selection
-        await this.adminHandler.showApplications(chatId, userId);
+        await this.adminHandler.showApplications(chatId, userId, 0, messageId);
         break;
 
       case "admin_add_program":
@@ -405,19 +371,8 @@ export class CallbackHandler {
         await this.adminHandler.deleteProgramMenu(chatId, userId);
         break;
 
-      case "admin_broadcast":
-        await this.adminHandler.startBroadcast(chatId, userId);
-        break;
-
-      case "broadcast_confirm":
-        await this.adminHandler.confirmBroadcast(chatId, userId);
-        return;
-
-      case "broadcast_cancel":
-        await this.adminHandler.cancelBroadcast(chatId, userId);
-        return;
-
-      case "admin_guides": // 👈 ЭТО ДОБАВИТЬ
+      case "admin_guides":
+        this.adminGuideHandler.resetDraft();
         await this.adminGuideHandler.showGuidesMenu(chatId, userId);
         break;
 
@@ -435,25 +390,6 @@ export class CallbackHandler {
       //   break;
 
 
-    }
-
-    // Handle per-application actions like admin_confirm_{id} and admin_reject_{id}
-    if (data.startsWith('admin_confirm_')) {
-      const appId = parseInt(data.replace('admin_confirm_', ''));
-      if (!isNaN(appId)) {
-        await this.adminHandler.confirmPayment(appId, userId! as number);
-      }
-      // await this.bot.answerCallbackQuery(query.id);
-      return;
-    }
-
-    if (data.startsWith('admin_reject_')) {
-      const appId = parseInt(data.replace('admin_reject_', ''));
-      if (!isNaN(appId)) {
-        await this.adminHandler.rejectApplication(appId);
-      }
-      // await this.bot.answerCallbackQuery(query.id);
-      return;
     }
 
     if (data.startsWith('admin_call_')) {
@@ -478,114 +414,36 @@ export class CallbackHandler {
     // await this.bot.answerCallbackQuery(query.id);
   }
 
-  private async handleNavigation(chatId: number, data: string, messageId?: number): Promise<void> {
-    Logger.info(`Навигация: ${data} для чата ${chatId}`);
-
-    try {
-      switch (data) {
-        case 'nav_info':
-          await this.showInfoBlocks(chatId);
-          break;
-        case 'nav_start':
-          await this.showStartMenu(chatId);
-          break;
-        case 'nav_prices':
-          await this.startHandler.handleNavigation(chatId, 'prices');
-          break;
-        case 'nav_programs':
-          await this.programsHandler.showPrograms(chatId);
-          break;
-        case 'nav_studio':
-          await this.startHandler.handleNavigation(chatId, 'studio');
-          break;
-        case 'nav_contacts':
-          await this.startHandler.handleNavigation(chatId, 'contacts');
-          break;
-        case 'nav_equipment':
-          await this.startHandler.handleNavigation(chatId, 'equipment');
-          break;
-        // case "nav_schedule":
-        //   await this.myBookingsHandler.showMyBookings(chatId, query.from.id);
-        //   break;
-
-        case 'nav_guides':
-          await this.startHandler.showGuidesList(chatId);
-          break;
-        case 'nav_prices':
-          await this.startHandler.handleNavigation(chatId, 'prices');
-          break;
-        case 'nav_booking':
-          await this.bot.sendMessage(chatId, 'Для записи выберите программу из списка:');
-          await this.programsHandler.showPrograms(chatId);
-          break;
-
-        case "admin_add_program":
-          await this.adminAddProgramHandler.start(chatId);
-          break;
-
-
-        case "add_type_group":
-          await this.adminAddProgramHandler.setType(chatId, "group");
-          break;
-
-        // case "add_type_intensive":
-        //   await this.adminAddProgramHandler.setType(chatId, "intensive");
-        //   break;
-
-        // case "add_type_open_group":
-        //   await this.adminAddProgramHandler.setType(chatId, "open_group");
-        //   break;
-
-        // case "add_type_individual":
-        //   await this.adminAddProgramHandler.setType(chatId, "individual");
-        //   break;
-
-        case "add_confirm":
-          await this.adminAddProgramHandler.confirm(chatId);
-          break;
-
-
-        default:
-          await this.bot.sendMessage(chatId, 'Выберите действие:');
-      }
-    } catch (error) {
-      Logger.error(`Ошибка навигации ${data}:`, error);
-      await this.bot.sendMessage(chatId, '❌ Произошла ошибка при навигации');
+  private async handleNavigation(chatId: number, data: string): Promise<void> {
+    switch (data) {
+      case 'nav_info':
+        await this.showInfoBlocks(chatId);
+        break;
+      case 'nav_start':
+        await this.bookingHandler.resetSession(chatId);
+        await this.bot.sendMessage(chatId, 'Что хочешь сделать?', { reply_markup: generateMainKeyboard() });
+        break;
+      case 'nav_programs':
+      case 'nav_prices':
+      case 'nav_booking':
+        await this.programsHandler.showPrograms(chatId);
+        break;
+      case 'nav_studio':
+      case 'nav_contacts':
+      case 'nav_equipment':
+        await this.startHandler.handleNavigation(chatId, data.slice(4));
+        break;
+      case 'nav_guides':
+        await this.startHandler.showGuidesList(chatId);
+        break;
+      default:
+        await this.bot.sendMessage(chatId, 'Выбери действие в меню.', { reply_markup: generateMainKeyboard() });
     }
   }
-
-  private async showStartMenu(chatId: number, messageId?: number): Promise<void> {
-    try {
-      const keyboard = {
-        inline_keyboard: [
-          [{ text: '💃 Записаться', callback_data: 'nav_programs' }],
-          // [{ text: '📅 Мои занятия', callback_data: 'nav_schedule' }],
-          [{ text: '📅 Мои занятия', callback_data: 'nav_my_bookings' },
-          { text: '🗓 Расписание студии', callback_data: 'nav_schedule' }],
-          [{ text: 'ℹ️ Информация', callback_data: 'nav_info' }],
-        ]
-      };
-
-      await this.bot.sendMessage(chatId, 'Выберите действие', {
-        parse_mode: 'HTML',
-        reply_markup: keyboard
-      });
-
-
-      Logger.success(`Главное меню показано для чата ${chatId}`);
-    } catch (error) {
-      Logger.error(`Ошибка показа главного меню для чата ${chatId}:`, error);
-      await this.bot.sendMessage(
-        chatId,
-        '❌ Произошла ошибка. Попробуйте команду /start'
-      );
-    }
-  }
-
 
   private async showInfoBlocks(chatId: number): Promise<void> {
     try {
-      const infoMessage = `ℹ️ <b>Тут все важная информация</b>\n\n`;
+      const infoMessage = `<b>Как подготовиться к занятию</b>\n\n`;
 
       const keyboard = {
         inline_keyboard: [
@@ -634,7 +492,7 @@ export class CallbackHandler {
 
 
 
-// import TelegramBot from 'node-telegram-bot-api';
+// import type TelegramBot from 'node-telegram-bot-api';
 // import { AdminHandler } from './adminHandler';
 // import { BookingHandler } from './bookingHandler';
 // import { ProgramsHandler } from './programsHandler';
@@ -644,6 +502,7 @@ export class CallbackHandler {
 // import { MyBookingsHandler } from './myBookingsHandler';
 // import { AdminGuideHandler } from './adminGuideHandler';
 // import { config } from '../config';
+
 
 // // Константы для callback данных
 // const CALLBACK_PREFIXES = {
@@ -691,7 +550,7 @@ export class CallbackHandler {
 //   private readonly handlers: Map<string, (data: string, query: TelegramBot.CallbackQuery) => Promise<void>>;
 
 //   constructor(
-//     private bot: TelegramBot,
+//     private bot: TelegramClient,
 //     private adminHandler: AdminHandler,
 //     private bookingHandler: BookingHandler,
 //     private programsHandler: ProgramsHandler,
@@ -872,12 +731,12 @@ export class CallbackHandler {
 
 //   private async handleSingleDate(data: string, chatId: number): Promise<void> {
 //     const sessionId = Number(data.replace(CALLBACK_PREFIXES.SINGLE_DATE, ''));
-//     await this.bookingHandler.selectSingleLessonDate(chatId, sessionId);
+//     await this.bookingHandler.selectSingleLessonDate(chatId, sessionId, message.message_id);
 //   }
 
 //   private async handleToggleFull(data: string, chatId: number): Promise<void> {
 //     const sessionId = Number(data.replace(CALLBACK_PREFIXES.TOGGLE_FULL, ''));
-//     await this.bookingHandler.toggleFullSession(chatId, sessionId);
+//     await this.bookingHandler.toggleFullSession(chatId, sessionId, message.message_id);
 //   }
 
 //   private async handleOptionFull(data: string, query: TelegramBot.CallbackQuery): Promise<void> {
@@ -940,7 +799,7 @@ export class CallbackHandler {
 //     } else if (data.startsWith(CALLBACK_PREFIXES.ADMIN_REJECT)) {
 //       const appId = parseInt(data.replace(CALLBACK_PREFIXES.ADMIN_REJECT, ''));
 //       if (!isNaN(appId)) {
-//         await this.adminHandler.rejectApplication(appId);
+//         await this.adminHandler.rejectApplication(appId, userId);
 //       }
 //     } else if (data.startsWith(CALLBACK_PREFIXES.ADMIN_CALL)) {
 //       const appId = parseInt(data.replace(CALLBACK_PREFIXES.ADMIN_CALL, ''));
@@ -968,7 +827,7 @@ export class CallbackHandler {
 //         await this.adminHandler.showAdminPanel(chatId, userId);
 //         break;
 //       case 'admin_applications':
-//         await this.adminHandler.showApplications(chatId, userId);
+//         await this.adminHandler.showApplications(chatId, userId, 0, messageId);
 //         break;
 //       case 'admin_bookings':
 //         await this.adminHandler.showBookings(chatId, userId);
@@ -980,7 +839,7 @@ export class CallbackHandler {
 //         await this.adminHandler.sendCelebration(userId);
 //         break;
 //       case 'admin_confirm_payment':
-//         await this.adminHandler.showApplications(chatId, userId);
+//         await this.adminHandler.showApplications(chatId, userId, 0, messageId);
 //         break;
 //       case 'admin_add_program':
 //         await this.adminAddProgramHandler.start(chatId);

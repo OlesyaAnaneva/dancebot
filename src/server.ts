@@ -1,29 +1,29 @@
-import express, { Request, Response } from 'express';
+import express, { ErrorRequestHandler } from 'express';
 import { createBot } from './bot';
+import { config, validateBotConfig } from './config';
+import { createWebhookHandler } from './webhook';
 
+validateBotConfig();
 const app = express();
 const bot = createBot();
 
-// Парсинг JSON
-app.use(express.json());
-
-// Webhook endpoint
-app.post('/api/bot', (req: Request, res: Response) => {
-  try {
-    bot.getBot().processUpdate(req.body);
-    res.status(200).json({ ok: true });
-  } catch (error) {
-    console.error('Webhook error:', error);
-    res.status(500).json({ error: 'Internal server error' });
-  }
+app.get('/api/bot', (_req, res) => {
+  res.json({ status: 'Bot alive' });
 });
 
-// Health check
-app.get('/api/bot', (_req: Request, res: Response) => {
-  res.status(200).json({ status: 'Bot alive' });
-});
+if (config.mode === 'webhook') {
+  const { authenticate, receive } = createWebhookHandler(config.webhookSecret, update => bot.handleUpdate(update));
+  app.post('/api/bot', authenticate, express.json({ limit: '128kb' }), receive);
+}
 
-const PORT = process.env.PORT || 8080;
-app.listen(PORT, () => {
-  console.log(`🚀 Server started on port ${PORT}`);
+const rejectInvalidBody: ErrorRequestHandler = (error, _req, res, _next) => {
+  const status = [400, 413, 415].includes(error.status) ? error.status : 500;
+  if (status === 500) console.error('HTTP request failed');
+  res.sendStatus(status);
+};
+app.use(rejectInvalidBody);
+
+const port = Number(process.env.PORT || 8080);
+app.listen(port, '0.0.0.0', () => {
+  console.log(`Server started on port ${port} (${config.mode})`);
 });

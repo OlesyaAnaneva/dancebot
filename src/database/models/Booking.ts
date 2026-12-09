@@ -21,6 +21,7 @@ export interface BookingWithRelations extends Booking {
     schedule: string;
     single_price?: number;
     status: string;
+    group_link?: string | null;
   };
 
   users?: {

@@ -1,33 +1,35 @@
-import TelegramBot from 'node-telegram-bot-api';
+import type TelegramBot from 'node-telegram-bot-api';
+import type { TelegramClient } from '../bot/telegramClient';
 import { AdminService } from '../database/services/AdminService';
 import { ApplicationService } from '../database/services/ApplicationService';
 import { BookingService } from '../database/services/BookingService';
 import { ProgramService } from '../database/services/ProgramService';
-import { formatApplication, formatBooking, formatCurrency, formatDate } from '../utils/formatters';
+import { escapeHtml, formatApplication, formatBooking, formatCurrency, formatDate } from '../utils/formatters';
 import { config } from '../config';
-import { generateAdminKeyboard } from '../utils/keyboards';
+import { buttonLabel, generateAdminKeyboard, pageButtons } from '../utils/keyboards';
 import { supabase } from "../database/supabase";
+
+import { bookingErrorMessage, isLatePayment, paymentState, studioDate } from '../utils/bookingRules';
+import { isTelegramId } from '../utils/telegramIdentity';
+
+import { BroadcastHandler } from './broadcastHandler';
 
 export class AdminHandler {
 
-  private broadcastMode = false;
-  private broadcastText: string | null = null;
-  private broadcastSegment: string = 'all';
+  readonly broadcast: BroadcastHandler;
 
   constructor(
-    private bot: TelegramBot,
+    private bot: TelegramClient,
     private adminService: AdminService,
     private applicationService: ApplicationService,
     private bookingService: BookingService,
     private programService: ProgramService
-  ) { }
-
-  isInBroadcastMode(): boolean {
-    return this.broadcastMode;
+  ) {
+    this.broadcast = new BroadcastHandler(bot, adminService, programService);
   }
 
   private async checkAccess(chatId: number, userId?: number): Promise<boolean> {
-    if (!userId) {
+    if (!userId || chatId !== userId) {
       await this.bot.sendMessage(chatId, '❌ Пользователь не найден');
       return false;
     }
@@ -43,69 +45,86 @@ export class AdminHandler {
 
   async showAdminPanel(chatId: number, userId?: number): Promise<void> {
     if (!await this.checkAccess(chatId, userId)) return;
-
-    await this.bot.sendMessage(
-      chatId,
-      '👑 <b>Панель администратора</b>\n\n Выбери действие:',
-      {
-        parse_mode: 'HTML',
-        reply_markup: generateAdminKeyboard()
-      }
-    );
+    if (userId) this.broadcast.resetDraft(chatId, userId);
+    const queue = await this.applicationService.getPending(0, 1).catch(() => undefined);
+    await this.bot.sendMessage(chatId, '👑 <b>Управление занятиями</b>', {
+      parse_mode: 'HTML', reply_markup: generateAdminKeyboard(queue?.count),
+    });
   }
 
-  async showApplications(chatId: number, userId?: number): Promise<void> {
+  async showApplications(chatId: number, userId: number, page = 0, messageId?: number): Promise<void> {
     if (!await this.checkAccess(chatId, userId)) return;
-
-    try {
-      const applications = await this.applicationService.getPending();
-
-      if (applications.length === 0) {
-        await this.bot.sendMessage(chatId, '📭 Нет заявок, ожидающих обработки', {
-          parse_mode: 'HTML',
-          reply_markup: {
-            inline_keyboard: [[
-              { text: "🏡 В админку", callback_data: "admin_panel" },
-            ]]
-          }
-        });
-        return;
-      }
-
-      // Отправляем заголовок с количеством заявок
-      const header = `📋 <b>Заявки на рассмотрении (${applications.length})</b>`;
-      // await this.bot.sendMessage(chatId, header, {
-      //   parse_mode: 'HTML',
-      //   reply_markup: {
-      //     inline_keyboard: [[{ text: '🔄 Обновить', callback_data: 'admin_applications' }]]
-      //   }
-      // });
-
-      // Для каждой заявки отправляем отдельное сообщение с кнопками Подтвердить/Отклонить
-      for (const app of applications) {
-        const text = await formatApplication(app);
-        const keyboard = {
-          inline_keyboard: [
-            [
-              { text: '✅ Подтвердить', callback_data: `admin_confirm_${app.id}` },
-              { text: '❌ Отклонить', callback_data: `admin_reject_${app.id}` }
-            ],
-            [
-              { text: '🔄 Обновить список', callback_data: 'admin_applications' },
-              { text: '📊 Статистика', callback_data: 'admin_stats' }
-            ]
-          ]
-        };
-
-        await this.bot.sendMessage(chatId, text, {
-          parse_mode: 'HTML',
-          reply_markup: keyboard
-        });
-      }
-    } catch (error) {
-      console.error('Error showing applications:', error);
-      await this.bot.sendMessage(chatId, '❌ Ошибка загрузки заявок');
+    const size = 6;
+    const { applications, count } = await this.applicationService.getPending(page, size);
+    if (page > 0 && !applications.length) {
+      await this.showApplications(chatId, userId, 0, messageId);
+      return;
     }
+    const lines = applications.map(app =>
+      `<b>№${app.id} · ${escapeHtml(buttonLabel(app.user_name || 'Ученица', 50))}</b> · ${formatCurrency(app.amount)}\n` +
+      `${escapeHtml(buttonLabel(app.programs?.title || 'Занятие', 80))}${isLatePayment(app) ? ' · после срока брони' : ''}`
+    );
+    const rows: TelegramBot.InlineKeyboardButton[][] = applications.map(app => [{
+      text: buttonLabel(`№${app.id} · ${app.user_name || 'Ученица'}`), callback_data: `admin_application_${app.id}`,
+    }]);
+    const navigation = pageButtons(page, (page + 1) * size < count, 'admin_queue_');
+    if (navigation.length) rows.push(navigation);
+    rows.push([
+      { text: 'Обновить', callback_data: `admin_queue_${page}` },
+      { text: '← Админка', callback_data: 'admin_panel' },
+    ]);
+    await this.showApplicationScreen(chatId,
+      `💳 <b>Переводы на проверке · ${count}</b>\n\n${lines.join('\n\n') || 'Все переводы обработаны.'}`,
+      rows, messageId);
+  }
+
+  async showApplication(
+    chatId: number, userId: number, id: number, mode: 'view' | 'verify' | 'decline', messageId?: number,
+  ): Promise<void> {
+    if (!await this.checkAccess(chatId, userId) || !isTelegramId(id)) return;
+    const app = await this.applicationService.getById(id);
+    const rows: TelegramBot.InlineKeyboardButton[][] = [];
+    if (!app) {
+      await this.showApplicationScreen(chatId, 'Заявка не найдена.', [
+        [{ text: '← К переводам', callback_data: 'admin_applications' }],
+      ], messageId);
+      return;
+    }
+    let text = await formatApplication(app);
+    if (paymentState(app) === 'review') {
+      if (mode === 'verify') {
+        text += `\n\nСверь в выписке сумму <b>${formatCurrency(app.amount)}</b>. Подтверждение закрепит место и уведомит ученицу.`;
+        rows.push([{ text: 'Да, перевод найден', callback_data: `admin_verify_${app.id}` }]);
+      } else if (mode === 'decline') {
+        text += '\n\nЗакрыть заявку? Место освободится, ученица получит уведомление.';
+        rows.push([{ text: 'Да, закрыть заявку', callback_data: `admin_decline_${app.id}` }]);
+      } else {
+        rows.push([{ text: 'Сверить перевод', callback_data: `admin_confirm_${app.id}` }]);
+        rows.push([{ text: 'Закрыть заявку', callback_data: `admin_reject_${app.id}` }]);
+      }
+    }
+    if (app.users?.username && /^[A-Za-z0-9_]{5,32}$/.test(app.users.username)) {
+      rows.push([{ text: 'Написать ученице', url: `https://t.me/${app.users.username}` }]);
+    }
+    rows.push(mode === 'view'
+      ? [{ text: '← К переводам', callback_data: 'admin_applications' }]
+      : [{ text: '← К заявке', callback_data: `admin_application_${app.id}` }]);
+    await this.showApplicationScreen(chatId, text, rows, messageId);
+  }
+
+  private async showApplicationScreen(
+    chatId: number, text: string, rows: TelegramBot.InlineKeyboardButton[][], messageId?: number,
+  ): Promise<void> {
+    const options = { parse_mode: 'HTML' as const, reply_markup: { inline_keyboard: rows } };
+    if (messageId) {
+      try {
+        await this.bot.editMessageText(text, { ...options, chat_id: chatId, message_id: messageId });
+        return;
+      } catch {
+        // An old Telegram message can be replaced by a fresh screen.
+      }
+    }
+    await this.bot.sendMessage(chatId, text, options);
   }
 
   async showBookings(chatId: number, userId?: number): Promise<void> {
@@ -181,7 +200,7 @@ export class AdminHandler {
         // ================================
         for (const [programTitle, programBookings] of Object.entries(groupedByProgram)) {
 
-          message += `💃 <b>${programTitle}</b>\n`;
+          message += `💃 <b>${escapeHtml(programTitle)}</b>\n`;
 
           for (let i = 0; i < programBookings.length; i++) {
             const booking = programBookings[i];
@@ -280,11 +299,11 @@ export class AdminHandler {
       let message = `📊 <b>Статистика</b>\n\n` +
         `<b>Заявки:</b>\n` +
         `• Всего: ${appStats.total}\n` +
-        `• Ожидают: ${appStats.pending}\n` +
+        `• Переводы на проверке: ${appStats.pending}\n` +
         `• Одобрены: ${appStats.approved}\n` +
         `• Оплачены: ${appStats.paid}\n` +
         (appStats.rejected ? `• Отклонены: ${appStats.rejected}\n` : '') +
-        `• Сумма: ${formatCurrency(appStats.totalAmount)}\n\n` +
+        `• Подтверждённая сумма: ${formatCurrency(appStats.totalAmount)}\n\n` +
         `<b>Записи:</b>\n` +
         `• Всего: ${bookingStats.total}\n` +
         `• Сумма: ${formatCurrency(bookingStats.totalAmount)}\n\n`;
@@ -389,29 +408,8 @@ export class AdminHandler {
     }
   }
 
-  async approveApplication(applicationId: number, userId?: number): Promise<void> {
-    try {
-      const application = await this.applicationService.getById(applicationId);
-      if (!application) return;
-
-      // Обновляем статус заявки
-      await this.applicationService.updateStatus(applicationId, 'approved');
-
-      // Создаем запись
-      const booking = await this.bookingService.createFromApplication(application);
-
-      // Обновляем счетчик участников
-      if (booking) {
-        await this.programService.incrementParticipants(application.program_id);
-      }
-
-      // TODO: Отправить уведомление пользователю
-    } catch (error) {
-      console.error('Error approving application:', error);
-    }
-  }
-
-  async rejectApplication(applicationId: number, reason?: string): Promise<void> {
+  async rejectApplication(applicationId: number, adminId: number, messageId?: number): Promise<void> {
+    if (!await this.checkAccess(adminId, adminId)) return;
     try {
       // Получаем данные заявки до обновления (чтобы знать, кому отправлять)
       const application = await this.applicationService.getById(applicationId);
@@ -422,19 +420,21 @@ export class AdminHandler {
       }
 
       // Обновляем статус заявки
-      await this.applicationService.updateStatus(applicationId, 'rejected', reason);
+      if (!await this.applicationService.reject(applicationId)) {
+        await this.bot.sendMessage(adminId, 'Заявка уже обработана.');
+        return;
+      }
+      await this.showApplicationScreen(adminId, `Заявка №${applicationId} закрыта.`, [
+        [{ text: '← К переводам', callback_data: 'admin_applications' }],
+      ], messageId);
 
       // Отправляем уведомление пользователю, если есть telegram_id
-      if (application.users?.telegram_id) {
+      if (isTelegramId(application.users?.telegram_id)) {
         const programTitle = application.programs?.title || 'Занятие';
 
         let message = `😔 <b>Заявка отклонена</b>\n\n` +
-          `💃 <b>${programTitle}</b>\n` +
+          `💃 <b>${escapeHtml(programTitle)}</b>\n` +
           `❌ К сожалению, ваша заявка была отклонена.\n\n`;
-
-        if (reason) {
-          message += `📝 <b>Причина:</b> ${reason}\n\n`;
-        }
 
         message += `💛 Если у вас есть вопросы, вы можете связаться с Аней напрямую.`;
 
@@ -457,7 +457,8 @@ export class AdminHandler {
   }
 
   // Показывает контактные данные заявителя администратору
-  async showApplicantContact(applicationId: number, adminId?: number): Promise<void> {
+  async showApplicantContact(applicationId: number, adminId: number): Promise<void> {
+    if (!await this.checkAccess(adminId, adminId)) return;
     try {
       const app = await this.applicationService.getById(applicationId);
       if (!app) {
@@ -483,271 +484,57 @@ export class AdminHandler {
 
 
 
-  async confirmPayment(applicationId: number, userId: number): Promise<void> {
+  async confirmPayment(applicationId: number, adminId: number, messageId?: number): Promise<void> {
+    if (!await this.checkAccess(adminId, adminId) || !isTelegramId(applicationId)) return;
+    let booking;
     try {
-      console.log(
-        `🔔 Admin confirmPayment called: applicationId=${applicationId}, by admin=${userId}`
-      );
+      booking = await this.bookingService.confirmPayment(applicationId);
+    } catch (error) {
+      const message = bookingErrorMessage(error);
+      if (!message) console.error('Payment confirmation transaction failed');
+      await this.bot.sendMessage(adminId, `❌ ${message || 'Не удалось подтвердить оплату. Попробуйте ещё раз.'}`);
+      return;
+    }
+    if (!booking) {
+      await this.bot.sendMessage(adminId, `Оплата по заявке #${applicationId} уже подтверждена.`);
+      return;
+    }
 
-      // ==========================================
-      // 1) Загружаем заявку
-      // ==========================================
-      let application = await this.applicationService.getById(applicationId);
-
-      if (!application) {
-        await this.bot.sendMessage(userId, `❌ Заявка #${applicationId} не найдена`);
-        return;
-      }
-
-      // ==========================================
-      // 2) Обновляем статус заявки → paid
-      // ==========================================
-      await this.applicationService.updateStatus(applicationId, "paid");
-
-      const updatedApp = await this.applicationService.getById(applicationId);
-
-      if (!updatedApp || updatedApp.status !== "paid") {
-        await this.bot.sendMessage(
-          userId,
-          `❌ Не удалось подтвердить оплату для заявки #${applicationId}`
-        );
-        return;
-      }
-
-      // ==========================================
-      // 3) Создаём booking
-      // ==========================================
-      let booking;
-
-      try {
-        booking = await this.bookingService.createFromApplication(updatedApp as any);
-
-        // ставим confirmed + paid
-        // await supabase
-        //   .from("bookings")
-        //   .update({
-        //     status: "confirmed",
-        //     payment_status: "paid",
-        //   })
-        //   .eq("id", booking.id);
-
-      } catch (e: any) {
-        if (e?.message === "duplicate_booking") {
-          await this.bot.sendMessage(
-            userId,
-            `⚠️ У пользователя уже есть подтверждённая запись на эту программу.`
-          );
-          return;
-        }
-
-        throw e;
-      }
-
-      if (!booking) {
-        await this.bot.sendMessage(
-          userId,
-          `❌ Не удалось создать запись для заявки #${applicationId}`
-        );
-        return;
-      }
-
-      console.log("✅ Booking created:", booking);
-
-
-      // ==========================================
-      // 5) Берём ближайшее занятие из sessions
-      // ==========================================
-    //   let nextSession: any = null;
-
-    //   if (booking.session_id) {
-    //     // 🎫 Разовое занятие
-    //     const { data } = await supabase
-    //       .from("program_sessions")
-    //       .select("session_date, session_time")
-    //       .eq("id", booking.session_id)
-    //       .single();
-
-    //     nextSession = data;
-
-    //   } else {
-    //       // 📦 Абонемент → берём ближайшую дату из application_sessions (ещё до booking_sessions)
-
-    //       const { data } = await supabase
-    //         .from("application_sessions")
-    //         .select(`
-    //   program_sessions(session_date, session_time)
-    // `)
-    //         .eq("application_id", updatedApp.id)
-    //         .order("program_sessions.session_date", { ascending: true })
-    //         .limit(1)
-    //         .single();
-
-    //       nextSession = data?.program_sessions;
-    //     }
-
-      // Определяем ближайшее занятие в зависимости от типа программы
-      let nextSession: any = null;
-      const program = updatedApp.programs;
-
-      if (!program) {
-        // Программа не найдена — оставляем "уточняется"
-      }
-      // 🎫 Разовое занятие в открытой группе
-      else if (booking.session_id) {
-        const { data } = await supabase
-          .from("program_sessions")
-          .select("session_date, session_time")
-          .eq("id", booking.session_id)
-          .single();
-        nextSession = data;
-      }
-      // 📦 Абонемент на открытую группу — первая выбранная сессия
-      else if (program.type === 'open_group' && booking.id) {
-        const { data } = await supabase
-          .from("booking_sessions")
-          .select(`
-      program_sessions(session_date, session_time)
-    `)
-          .eq("booking_id", booking.id)
-          .order("program_sessions.session_date", { ascending: true })
-          .limit(1)
-          .single();
-        nextSession = data?.program_sessions;
-      }
-      // 👥 Групповые занятия и интенсивы — ближайшая сессия из расписания программы
-      else if (['group', 'intensive'].includes(program.type)) {
-        const { data } = await supabase
-          .from("program_sessions")
-          .select("session_date, session_time")
-          .eq("program_id", program.id)
-          .gte("session_date", new Date().toISOString().split('T')[0]) // только будущие даты
-          .order("session_date", { ascending: true })
-          .limit(1)
-          .single();
-        nextSession = data;
-      }
-
-
-      // ==========================================
-      // 6) Уведомляем ученика
-      // ==========================================
-      const userTelegramId = updatedApp.users?.telegram_id;
-      const { data: programDb } = await supabase
-        .from('programs')
-        .select('*')
-        .eq('id', updatedApp.program_id)
-        .single();
-      
-      // Определяем текст для занятия
-      let scheduleText = '';
-      if (nextSession) {
-        scheduleText = `📅 <b>Ближайшее занятие:</b> ${formatDate(nextSession.session_date)}\n` +
-          `⏰ <b>Время:</b> ${nextSession.session_time || 'уточняется'}`;
-      } else if (programDb?.schedule) {
-        scheduleText = `📅 <b>Расписание:</b> ${programDb.schedule}`;
-      } else {
-        scheduleText = `📅 Ближайшее занятие уточняется`;
-      }
-
-      let message = `🎉 <b>Запись подтверждена!</b>\n\n` +
-        `💃 <b>${updatedApp.programs?.title || 'Занятие'}</b>\n` +
-        `✅ Оплата получена, место закреплено за вами.\n\n` +
-        scheduleText + `\n\n` +
-        `📍 <b>Адрес студии:</b>\n` +
-        `${config.studio.address}\n\n` +
-        `👗 <b>Что взять с собой:</b>\n` +
-        `• удобную одежду\n` +
-        `• танцевальные туфли на каблуке\n` +
-        `• воду\n\n`;
-
-      if (programDb?.group_link) {
-        message += `🔗 <b>Ссылка на чат группы:</b>\n${programDb.group_link}\n\n`;
-      } else if (updatedApp.programs?.group_link) {
-        message += `🔗 <b>Ссылка на чат группы:</b>\n${updatedApp.programs.group_link}\n\n`;
-      }
-
-      message += `💛 Если планы изменятся — напишите Ане заранее.\n\n` +
-        `До встречи на тренировке ✨`;
-
-      if (userTelegramId) {
-        await this.bot.sendMessage(
-          userTelegramId,
-          message,
-          {
-            parse_mode: "HTML",
-            reply_markup: {
-              inline_keyboard: [
-                [{ text: "📅 Мои занятия", callback_data: "nav_my_bookings" }],
-                [{ text: "💬 Написать Ане", url: "https://t.me/anv_karelina" }],
-                [{ text: "🏠 В меню", callback_data: "nav_start" }],
-              ],
-            },
+    let notified = false;
+    try {
+      const application = await this.applicationService.getById(applicationId);
+      if (application && isTelegramId(application.users?.telegram_id)) {
+        const sessions = await this.programService.getSessions(booking.program_id);
+        const selected = booking.session_id ? [booking.session_id] : application.session_ids;
+        const next = selected?.length
+          ? sessions.find(session => selected.includes(session.id))
+          : sessions.find(session => session.session_date >= studioDate());
+        const schedule = next
+          ? `${formatDate(next.session_date)} — ${next.session_time}`
+          : application.programs?.schedule || 'Ближайшее занятие уточняется';
+        const groupLink = application.programs?.group_link;
+        await this.bot.sendMessage(application.users.telegram_id,
+          `🎉 <b>Запись подтверждена!</b>\n\n💃 <b>${escapeHtml(application.programs?.title || 'Занятие')}</b>\n` +
+          `✅ Оплата получена, место закреплено за вами.\n\n📅 ${escapeHtml(schedule)}\n` +
+          `📍 ${escapeHtml(config.studio.address)}\n\nВозьмите удобную одежду, танцевальные туфли и воду.`, {
+            parse_mode: 'HTML',
+            reply_markup: { inline_keyboard: [
+              [{ text: '📅 Мои занятия', callback_data: 'nav_my_bookings' }],
+              ...(groupLink && /^https:\/\/t\.me\//i.test(groupLink) ? [[{ text: '🔗 Чат группы', url: groupLink }]] : []),
+              [{ text: '💬 Написать Ане', url: 'https://t.me/anv_karelina' }],
+            ] },
           }
         );
-        console.log(`✅ User notified: ${userTelegramId}`);
-      
-        if (programDb?.group_link || updatedApp.programs?.group_link) {
-          const chatLink = programDb?.group_link || updatedApp.programs?.group_link;
-
-          await new Promise(resolve => setTimeout(resolve, 500));
-
-          await this.bot.sendMessage(
-            userTelegramId,
-            `🎉 <b>Последний шаг!</b>\n\n` +
-            `Осталось только вступить в чат группы, чтобы быть на связи с другими участницами и ничего не пропустить ✨\n\n` +
-            `🔗 <b>Чат группы:</b>\n` +
-            `${chatLink}\n\n` +
-            `💡 Если вдруг потеряете ссылку — не проблема! Она всегда будет ` +
-            `доступна в разделе "📅 Мои занятия". Просто найдите свою программу и нажмите "🔗 Чат группы".\n\n` +
-            `💛 Ждём в чатике! 👋`,
-            {
-              parse_mode: "HTML",
-              reply_markup: {
-                inline_keyboard: [
-                  [
-                    {
-                      text: "🔗 Перейти в чат",
-                      url: chatLink
-                    }
-                  ],
-                  [
-                    {
-                      text: "📅 Мои занятия",
-                      callback_data: "nav_my_bookings"
-                    }
-                  ]
-                ]
-              }
-            }
-          );
-          console.log(`✅ Ссылка на чат отправлена пользователю ${userTelegramId}`);
-        }
+        notified = true;
       }
-
-      
-      // ==========================================
-      // 7) Увеличиваем участников
-      // ==========================================
-      await this.programService.incrementParticipants(updatedApp.program_id);
-
-      // ==========================================
-      // 8) Сообщение админу
-      // ==========================================
-      await this.bot.sendMessage(
-        userId,
-        `✅ Оплата подтверждена для заявки #${applicationId}`
-      );
-
-    } catch (error) {
-      console.error("❌ Error confirming payment:", error);
-
-      await this.bot.sendMessage(
-        userId,
-        "❌ Ошибка при подтверждении оплаты"
-      );
+    } catch {
+      console.error('Payment confirmed, student notification failed');
     }
+    await this.showApplicationScreen(adminId, `✅ Оплата по заявке №${applicationId} подтверждена.` +
+      (notified ? '' : '\nУведомление ученице не доставлено. Напиши ей вручную.'), [
+        [{ text: '← К переводам', callback_data: 'admin_applications' }],
+      ], messageId);
   }
-
 
   async showActivitiesMenu(chatId: number, userId?: number) {
     if (!await this.checkAccess(chatId, userId)) return;
@@ -761,7 +548,7 @@ export class AdminHandler {
           inline_keyboard: [
             [{ text: "➕ Создать активность", callback_data: "admin_add_program" }],
             [{ text: "📋 Список активностей", callback_data: "admin_list_programs" }],
-            [{ text: "🗑 Удалить активность", callback_data: "admin_delete_program" }],
+            [{ text: "Скрыть занятие", callback_data: "admin_delete_program" }],
             [{ text: "🔙 Назад", callback_data: "admin_panel" }]
           ]
         }
@@ -793,7 +580,7 @@ export class AdminHandler {
               inline_keyboard: [
                 [{ text: "➕ Создать активность", callback_data: "admin_add_program" }],
                 [{ text: "📋 Список активностей", callback_data: "admin_list_programs" }],
-                [{ text: "🗑 Удалить активность", callback_data: "admin_delete_program" }],
+                [{ text: "Скрыть занятие", callback_data: "admin_delete_program" }],
                 [{ text: "🏡 В админку", callback_data: "admin_panel" }]
               ]
             }
@@ -1148,390 +935,59 @@ export class AdminHandler {
     const programs = await this.programService.getAllActive();
 
     if (!programs.length) {
-      await this.bot.sendMessage(chatId, "📭 Нет активных занятий для удаления.");
+      await this.bot.sendMessage(chatId, "Сейчас нет активных занятий.");
       return;
     }
 
     const keyboard = programs.map(p => [
       {
-        text: `🗑 ${p.title}`,
+        text: buttonLabel(p.title),
         callback_data: `admin_delete_${p.id}`
       }
     ]);
 
     keyboard.push([{ text: "🔙 Назад", callback_data: "admin_activities" }]);
 
-    await this.bot.sendMessage(chatId, "Выбери активность для удаления:", {
+    await this.bot.sendMessage(chatId, "Какое занятие скрыть?", {
       reply_markup: { inline_keyboard: keyboard }
     });
   }
 
 
-  async deleteProgramById(chatId: number, programId: number, userId?: number) {
+  async confirmHideProgram(chatId: number, programId: number, userId: number, messageId?: number) {
     if (!await this.checkAccess(chatId, userId)) return;
+    const program = await this.programService.getById(programId);
+    if (!program || program.status === 'deleted') {
+      await this.bot.sendMessage(chatId, 'Занятие уже скрыто или не найдено.');
+      return;
+    }
+    await this.showApplicationScreen(chatId,
+      `<b>Скрыть «${escapeHtml(program.title)}»?</b>\n\n` +
+      'Новые записи закроются, а подтверждённые сохранятся. Если есть активные брони или переводы на проверке, их нужно обработать перед скрытием.',
+      [
+        [{ text: 'Да, скрыть занятие', callback_data: `admin_remove_${programId}` }],
+        [{ text: '← К занятиям', callback_data: 'admin_activities' }],
+      ], messageId);
+  }
 
+  async deleteProgramById(chatId: number, programId: number, userId: number, messageId?: number) {
+    if (!await this.checkAccess(chatId, userId)) return;
+    let text;
     try {
-      await this.programService.deleteProgram(programId);
-
-      await this.bot.sendMessage(chatId, "✅ Активность удалена!");
-
-      await this.showActivitiesMenu(chatId, userId);
+      text = await this.programService.deleteProgram(programId)
+        ? 'Занятие скрыто из каталога.' : 'Занятие уже скрыто или не найдено.';
     } catch (error) {
-      console.error("Ошибка удаления:", error);
-
-      await this.bot.sendMessage(chatId, "❌ Не удалось удалить активность.");
-    }
-  }
-
-
-  // async startBroadcast(chatId: number, userId?: number) {
-  //   if (!await this.checkAccess(chatId, userId)) return;
-
-  //   this.broadcastMode = true;
-
-  //   await this.bot.sendMessage(
-  //     chatId,
-  //     "📢 <b>Рассылка</b>\n\n✍️ Напиши сообщение, которое нужно отправить всем ученикам:",
-  //     {
-  //       parse_mode: "HTML",
-  //       reply_markup: {
-  //         inline_keyboard: [
-  //           [{ text: "❌ Отмена", callback_data: "broadcast_cancel" }]
-  //         ]
-  //       }
-  //     }
-  //   );
-  // }
-
-
-  async startBroadcast(chatId: number, userId?: number) {
-    if (!await this.checkAccess(chatId, userId)) return;
-
-    // Показываем меню выбора сегмента
-    await this.showBroadcastSegmentMenu(chatId);
-  }
-
-  async showBroadcastSegmentMenu(chatId: number) {
-    const programs = await this.programService.getAllActive();
-
-    if (!programs.length) {
-      await this.bot.sendMessage(chatId, "📭 Нет активных занятий для рассылки");
-      return;
-    }
-
-    const keyboard = programs.map(p => [
-      {
-        text: `💃 ${p.title}`,
-        callback_data: `broadcast_program_${p.id}`
-      }
-    ]);
-
-    keyboard.push(
-      [{ text: "📌 Всем активным ученикам", callback_data: "broadcast_active" }],
-      [{ text: "👥 Всем вообще", callback_data: "broadcast_all" }],
-      [{ text: "❌ Отмена", callback_data: "broadcast_cancel" }]
-    );
-
-    await this.bot.sendMessage(chatId, "📢 Кому отправить сообщение?", {
-      reply_markup: { inline_keyboard: keyboard }
-    });
-  }
-
-
-  async handleSegmentSelection(chatId: number, segment: string, userId?: number) {
-    if (!await this.checkAccess(chatId, userId)) return;
-
-    this.broadcastSegment = segment;
-    this.broadcastMode = true;
-
-    let segmentDescription = '';
-
-    if (segment === 'all') {
-      segmentDescription = 'всем ученикам';
-    } else if (segment === 'active') {
-      segmentDescription = 'всем активным ученикам (с подтверждёнными записями)';
-    } else if (segment.startsWith('program_')) {
-      const programId = Number(segment.replace('program_', ''));
-      // Можно загрузить название программы для красоты
-      const program = await this.programService.getById(programId);
-      segmentDescription = program
-        ? `участникам программы «${program.title}»`
-        : `участникам программы #${programId}`;
-    } else {
-      // Для обратной совместимости с другими типами (group, individual и т.д.)
-      const segmentNames: Record<string, string> = {
-        'group': 'ученикам групповых занятий',
-        'individual': 'ученикам индивидуальных занятий',
-        'open_group': 'ученикам открытых групп',
-        'intensive': 'ученикам интенсивов'
-      };
-      segmentDescription = segmentNames[segment] || `сегменту "${segment}"`;
-    }
-
-    await this.bot.sendMessage(
-      chatId,
-      `✍️ <b>Текст рассылки</b>\n` +
-      `────────────────\n` +
-      `<i>Кому:</i> <b>${segmentDescription}</b>\n\n` +
-      `👇 Пиши ниже:`,
-      {
-        parse_mode: 'HTML',
-        reply_markup: {
-          inline_keyboard: [
-            [{ text: '🚫 Отмена', callback_data: 'broadcast_cancel' }]
-          ]
-        }
-      }
-    );
-  }
-
-  async handleBroadcastMessage(chatId: number, text: string): Promise<boolean> {
-    if (!this.broadcastMode) return false;
-
-    this.broadcastText = text;
-    this.broadcastMode = false;
-
-    // Получаем пользователей для выбранного сегмента
-    const users = await this.adminService.getUsersBySegment(this.broadcastSegment);
-    const count = users.length;
-
-    if (count === 0) {
-      await this.bot.sendMessage(
-        chatId,
-        `❌ <b>Нет получателей!</b>\n\n` +
-        `Для выбранного сегмента не найдено ни одного пользователя.`,
-        { parse_mode: 'HTML' }
-      );
-      this.broadcastText = null;
-      return true;
-    }
-
-    const segmentNames = {
-      'all': 'всем ученикам',
-      'group': 'ученикам групповых занятий',
-      'individual': 'ученикам индивидуальных занятий',
-      'open_group': 'ученикам открытых групп',
-      'intensive': 'ученикам интенсивов'
-    };
-
-    const segmentLabel =
-      this.broadcastSegment === "all"
-        ? "всем ученикам"
-        : this.broadcastSegment === "active"
-          ? "всем активным"
-          : this.broadcastSegment.startsWith("program_")
-            ? "участникам выбранной активности"
-            : "получателям";
-
-    await this.bot.sendMessage(
-      chatId,
-      `👀 <b>Предпросмотр рассылки:</b>\n\n${text}\n\n` +
-      `📊 <b>Получатели:</b> ${segmentLabel} (${count} чел.)\n\n` +
-      `Отправляем сообщение?`,
-      {
-        parse_mode: "HTML",
-        reply_markup: {
-          inline_keyboard: [
-            [
-              { text: `✅ Да, отправить (${count})`, callback_data: "broadcast_confirm" },
-              { text: "❌ Отмена", callback_data: "broadcast_cancel" }
-            ]
-          ]
-        }
-      }
-    );
-
-    return true;
-  }
-
-  async confirmBroadcast(chatId: number, userId?: number) {
-    if (!await this.checkAccess(chatId, userId)) return;
-    if (!this.broadcastText) {
-      await this.bot.sendMessage(chatId, "❌ Нет текста для рассылки.");
-      return;
-    }
-
-    // Получаем пользователей
-    const users = await this.adminService.getUsersBySegment(this.broadcastSegment);
-    const total = users.length;
-
-    if (total === 0) {
-      await this.bot.sendMessage(chatId, "❌ Нет получателей для рассылки.");
-      this.broadcastText = null;
-      return;
-    }
-
-    await this.bot.sendMessage(chatId, `🚀 Начинаю рассылку для ${total} пользователей...`);
-
-    let success = 0;
-    let failed = 0;
-    const failedUsers: string[] = [];
-
-    // Отправляем сообщения
-    for (let i = 0; i < users.length; i++) {
-      const user = users[i];
-
-      try {
-        const message = `💌 *Сообщение от Ани!*\n\n${this.broadcastText}\n\nЕсли есть вопросы, пиши в личку 🤗\n\nP.S. Это рассылка через нашего ботика, чтобы я могла оперативно делиться важным с вами 💫`;
-
-        await this.bot.sendMessage(user.telegram_id, message, {
-          parse_mode: 'Markdown'
-        });
-        success++;
-
-        // Пауза между отправками
-        if (i < users.length - 1) {
-          await new Promise(resolve => setTimeout(resolve, 50));
-        }
-      } catch (error) {
-        console.error(`Failed to send to user ${user.telegram_id}:`, error);
-        failed++;
-        failedUsers.push(user.first_name || `User ${user.telegram_id}`);
+      if (error && typeof error === 'object' && 'message' in error && error.message === 'program_has_open_payments') {
+        text = 'У занятия есть активные брони или заявки. Проверь отмеченные переводы и дождись окончания неоплаченных броней.';
+      } else {
+        text = 'Не удалось скрыть занятие. Попробуй ещё раз.';
+        console.error('Could not archive program');
       }
     }
-
-    // Итоговое сообщение
-    const segmentNames = {
-      'all': 'Всем ученикам',
-      'group': 'Ученикам групповых занятий',
-      'individual': 'Ученикам индивидуальных занятий',
-      'open_group': 'Ученикам открытых групп',
-      'intensive': 'Ученикам интенсивов'
-    };
-    const segmentLabel =
-      this.broadcastSegment === "all"
-        ? "всем ученикам"
-        : this.broadcastSegment === "active"
-          ? "всем активным"
-          : this.broadcastSegment.startsWith("program_")
-            ? "участникам выбранной активности"
-            : "получателям";
-
-    let resultMessage = `✅ <b>Рассылка завершена!</b>\n\n` +
-      `<b>Сегмент:</b> ${segmentLabel}\n` +
-      `<b>📩 Успешно:</b> ${success}\n` +
-      `<b>⚠️ Ошибок:</b> ${failed}\n` +
-      `<b>📊 Всего:</b> ${total}`;
-
-    if (failed > 0 && failedUsers.length > 0) {
-      resultMessage += `\n\n<b>Не удалось отправить:</b>\n`;
-      resultMessage += failedUsers.slice(0, 5).map(name => `• ${name}`).join('\n');
-      if (failedUsers.length > 5) {
-        resultMessage += `\n• ...и еще ${failedUsers.length - 5}`;
-      }
-    }
-
-    await this.bot.sendMessage(
-      chatId,
-      resultMessage,
-      {
-        parse_mode: "HTML",
-        reply_markup: {
-          inline_keyboard: [
-            [{ text: "📢 Новая рассылка", callback_data: "admin_broadcast" }],
-            [{ text: "🏡 В админку", callback_data: "admin_panel" }]
-          ]
-        }
-      }
-    );
-
-    // Сбрасываем состояние
-    this.broadcastText = null;
-    this.broadcastSegment = 'all';
-  }
-
-  async cancelBroadcast(chatId: number, userId?: number) {
-    if (!await this.checkAccess(chatId, userId)) return;
-
-    this.broadcastMode = false;
-    this.broadcastText = null;
-    this.broadcastSegment = 'all';
-
-    await this.bot.sendMessage(chatId, "❌ Рассылка отменена.", {
-      reply_markup: {
-        inline_keyboard: [
-          [{ text: "🏡 В админку", callback_data: "admin_panel" }]
-        ]
-      }
-    });
-  }
-
-  // Обработка callback-запросов
-  async handleCallbackQuery(callbackQuery: TelegramBot.CallbackQuery) {
-    const { data, message, from } = callbackQuery;
-    const chatId = message?.chat.id;
-    const userId = from?.id;
-
-    if (!chatId || !data) return;
-
-    try {
-
-      // 💃 Выбор конкретной активности
-      if (data.startsWith("broadcast_program_")) {
-        const programId = Number(data.replace("broadcast_program_", ""));
-        this.broadcastSegment = `program_${programId}`;
-        this.broadcastMode = true;
-
-        await this.bot.sendMessage(
-          chatId,
-          "✍️ Напиши сообщение для участников этой активности:"
-        );
-        return;
-      }
-
-      // 📌 Всем активным
-      if (data === "broadcast_active") {
-        this.broadcastSegment = "active";
-        this.broadcastMode = true;
-
-        await this.bot.sendMessage(chatId, "✍️ Напиши сообщение для всех активных учеников:");
-        return;
-      }
-
-      // 👥 Всем вообще
-      if (data === "broadcast_all") {
-        this.broadcastSegment = "all";
-        this.broadcastMode = true;
-
-        await this.bot.sendMessage(chatId, "✍️ Напиши сообщение для всех учеников:");
-        return;
-      }
-
-      // ✅ Подтверждение
-      if (data === "broadcast_confirm") {
-        await this.confirmBroadcast(chatId, userId);
-        return;
-      }
-
-      // ❌ Отмена
-      if (data === "broadcast_cancel") {
-        await this.cancelBroadcast(chatId, userId);
-        return;
-      }
-
-      // Запуск меню
-      if (data === "admin_broadcast") {
-        await this.startBroadcast(chatId, userId);
-        return;
-      }
-
-      await this.bot.answerCallbackQuery(callbackQuery.id);
-
-    } catch (error) {
-      console.error("Broadcast callback error:", error);
-    }
-  }
-
-  async startBroadcastForProgram(chatId: number, programId: number, userId?: number) {
-    if (!await this.checkAccess(chatId, userId)) return;
-
-    this.broadcastSegment = `program_${programId}`;
-    this.broadcastMode = true;
-
-    await this.bot.sendMessage(
-      chatId,
-      "✍️ Напиши сообщение для участников этой активности:"
-    );
+    await this.showApplicationScreen(chatId, text, [
+      [{ text: 'К переводам', callback_data: 'admin_applications' }],
+      [{ text: '← К занятиям', callback_data: 'admin_activities' }],
+    ], messageId);
   }
 
 }

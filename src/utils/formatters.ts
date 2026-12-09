@@ -1,3 +1,4 @@
+import { formatStudioDeadline, isLatePayment, paymentState } from './bookingRules';
 import { supabase } from "../database/supabase";
 
 export function escapeHtml(text: string): string {
@@ -33,6 +34,7 @@ export function formatDate(date: string | Date): string {
   }
 
   const options: Intl.DateTimeFormatOptions = {
+    timeZone: 'Europe/Moscow',
     weekday: 'short',
     day: 'numeric',
     month: 'long'
@@ -50,6 +52,7 @@ export function formatDateRange(startDate: string | Date, endDate: string | Date
   }
 
   const startStr = start.toLocaleDateString('ru-RU', {
+    timeZone: 'Europe/Moscow',
     day: 'numeric',
     month: 'long'
   });
@@ -59,6 +62,7 @@ export function formatDateRange(startDate: string | Date, endDate: string | Date
   }
 
   const endStr = end.toLocaleDateString('ru-RU', {
+    timeZone: 'Europe/Moscow',
     day: 'numeric',
     month: 'long'
   });
@@ -89,7 +93,7 @@ export function formatProgram(program: any): string {
 
   // Описание
   if (program.description) {
-    message += `${program.description}\n\n`;
+    message += `${escapeHtml(program.description)}\n\n`;
   }
 
   // Для интенсивов показываем даты и расписание
@@ -118,7 +122,7 @@ export function formatProgram(program: any): string {
           if (line.includes('—')) {
             // Убираем HTML теги для чистоты
             const cleanLine = line.replace(/<[^>]*>/g, '');
-            message += `${cleanLine}\n`;
+            message += `${escapeHtml(cleanLine)}\n`;
           }
         });
       } else {
@@ -127,10 +131,10 @@ export function formatProgram(program: any): string {
         const timeMatch = program.schedule.match(/\d{2}:\d{2}/);
         if (timeMatch) {
           // Если есть время, показываем как есть
-          message += `${program.schedule}\n`;
+          message += `${escapeHtml(program.schedule)}\n`;
         } else {
           // Если времени нет, добавляем заглушку
-          message += `${program.schedule}\n`;
+          message += `${escapeHtml(program.schedule)}\n`;
           message += `⏰ Время уточняется\n`;
         }
       }
@@ -149,18 +153,22 @@ export function formatProgram(program: any): string {
     }
 
     if (program.schedule) {
-      message += `⏰ <b>Расписание:</b> ${program.schedule}\n`;
+      message += `⏰ <b>Расписание:</b> ${escapeHtml(program.schedule)}\n`;
     }
   }
 
   // Цены
   message += `\n💰 <b>Цена:</b> ${formatCurrency(program.price)}`;
   if (program.single_price) {
-    message += `\n💳 <b>Разовое:</b> ${formatCurrency(program.single_price)} ₽`;
+    message += `\n💳 <b>Разовое:</b> ${formatCurrency(program.single_price)}`;
   }
 
   // Места
-  message += `\n👥 <b>Места:</b> ${program.current_participants}/${program.max_participants} (${spotsText})`;
+  if (program.type === 'open_group') {
+    message += `\n👥 <b>Мест на занятие:</b> ${program.max_participants}`;
+  } else {
+    message += `\n👥 <b>Места:</b> ${program.current_participants}/${program.max_participants} (${spotsText})`;
+  }
 
   // Ссылка на группу (если есть)
   // if (program.group_link) {
@@ -241,17 +249,24 @@ export async function formatApplication(app: any) {
   // ================================
   // 💬 Финальный текст
   // ================================
-  return (
-    `⏳ <b>ЗАЯВКА #${app.id}</b>\n\n` +
-    `👤 <b>${userName}</b>\n` +
-    `📞 <code>${phone}</code>\n\n` +
-    `💃 <b>${programTitle}</b>\n\n` +
-    (bookingType ? `${bookingType}\n\n` : "") +
-    (datesText ? `${datesText}\n\n` : "") +
-    `💰 <b>${formatCurrency(app.amount)}</b>\n` +
-    `📝 <b>Комментарий:</b> ${notes}\n\n` +
-    `📌 Статус: ⏳ ожидает подтверждения оплаты`
-  );
+  const state = paymentState(app);
+  if (!datesText && app.programs?.schedule) {
+    datesText = `Расписание: ${escapeHtml(app.programs.schedule.slice(0, 350))}`;
+  }
+  const status = state === 'review'
+    ? (isLatePayment(app) ? 'Перевод отмечен после срока брони. Уточни свободное место.' : 'Перевод ждёт сверки.')
+    : state === 'confirmed' ? 'Запись подтверждена.'
+    : state === 'closed' ? 'Заявка закрыта.'
+    : state === 'expired' ? 'Время брони истекло.'
+    : 'Ученица ещё не отметила перевод.';
+  const reported = app.payment_reported_at ? `Отметка о переводе · ${formatStudioDeadline(app.payment_reported_at)}` : '';
+  return [
+    `<b>Заявка №${app.id} · ${formatCurrency(app.amount)}</b>`,
+    `<b>${programTitle}</b>\n${userName} · ${phone}`,
+    [bookingType, datesText].filter(Boolean).join('\n'),
+    app.user_notes ? `Пожелания: ${notes}` : '',
+    [status, reported].filter(Boolean).join('\n'),
+  ].filter(Boolean).join('\n\n');
 }
 
 export function formatBooking(booking: any): string {
@@ -262,7 +277,7 @@ export function formatBooking(booking: any): string {
 
   // No attended tracking — always show as booking line without attended icon
   return `${firstLine}\n` +
-    `💃 ${booking.programs?.title || 'Неизвестно'}\n` +
+    `💃 ${escapeHtml(booking.programs?.title || 'Неизвестно')}\n` +
     `💰 ${formatCurrency(booking.amount)}\n` +
     `📅 ${formatDate(booking.created_at)}`;
 }

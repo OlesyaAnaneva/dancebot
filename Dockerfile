@@ -1,16 +1,17 @@
-FROM node:20
-
+FROM node:22-bookworm-slim AS build
 WORKDIR /app
-
-# зависимости
 COPY package*.json ./
-RUN npm install
-
-# код
-COPY . .
-
-# билд
+RUN npm ci
+COPY tsconfig.json ./
+COPY src ./src
 RUN npm run build
 
-# запуск
-CMD ["npm", "run", "start"]
+FROM node:22-bookworm-slim
+ENV NODE_ENV=production
+WORKDIR /app
+COPY --chmod=0644 package*.json ./
+RUN npm ci --omit=dev
+COPY --from=build /app/dist ./dist
+USER node
+EXPOSE 8080
+CMD ["node", "dist/server.js"]

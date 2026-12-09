@@ -1,6 +1,7 @@
-import TelegramBot from "node-telegram-bot-api";
+import type { TelegramClient } from '../bot/telegramClient';
 import { ProgramService } from "../database/services/ProgramService";
-import { addDuration, durationOptions, formatDuration } from "../utils/formatters";
+import { addDuration, durationOptions, escapeHtml, formatDuration } from "../utils/formatters";
+import { studioDate } from "../utils/bookingRules";
 import { generateSessions } from "../utils/scheduleGenerator";
 
 interface ScheduleEntry {
@@ -51,7 +52,7 @@ export class AdminAddProgramHandler {
 
 
   constructor(
-    private bot: TelegramBot,
+    private bot: TelegramClient,
     private programService: ProgramService
   ) { }
 
@@ -202,13 +203,19 @@ export class AdminAddProgramHandler {
     }
 
     // разбираем дату
-    let [dd, mm, yy] = date.split(".");
+    const [dd, mm, yy] = date.split(".");
 
     // ✅ превращаем 26 → 2026
     const yyyy = "20" + yy;
 
     // ISO формат для базы
     const isoDate = `${yyyy}-${mm}-${dd}`;
+
+    const calendarDate = new Date(isoDate);
+    if (Number.isNaN(calendarDate.getTime()) || calendarDate.toISOString().slice(0, 10) !== isoDate || isoDate < studioDate()) {
+      await this.bot.sendMessage(chatId, "❌ Укажите существующую дату, которая ещё не прошла.");
+      return;
+    }
 
     // сохраняем
     this.drafts[chatId].start_date = isoDate;
@@ -229,23 +236,23 @@ export class AdminAddProgramHandler {
       }
 
       // ✅ правильный парсинг ISO даты
-      const [y, m, d] = isoDate.split("-").map(Number);
-
-      const start = new Date(y, m - 1, d);
+      const start = calendarDate;
       const end = new Date(start);
 
-      end.setDate(end.getDate() + (days - 1));
+      end.setUTCDate(end.getUTCDate() + (days - 1));
 
       this.drafts[chatId].end_date = days === 1 ? isoDate : end.toISOString().split("T")[0];
 
       // красивый вывод дат
       const startLabel = start.toLocaleDateString("ru-RU", {
+        timeZone: "UTC",
         weekday: "long",
         day: "numeric",
         month: "long",
       });
 
       const endLabel = end.toLocaleDateString("ru-RU", {
+        timeZone: "UTC",
         weekday: "long",
         day: "numeric",
         month: "long",
@@ -369,6 +376,11 @@ export class AdminAddProgramHandler {
 
   async addSchedule(chatId: number, time: string, duration?: number) {
     const day = this.tempDay[chatId];
+    if (!day || !/^(?:[01]?\d|2[0-3]):[0-5]\d$/.test(time)) {
+      await this.bot.sendMessage(chatId, "❌ Выберите день и укажите время в формате 09:30.");
+      return;
+    }
+    time = time.padStart(5, "0");
 
     // Если длительность не передана, спрашиваем
     if (!duration) {
@@ -759,8 +771,8 @@ export class AdminAddProgramHandler {
     if (draft.type === "individual") {
       msg =
         `👤 <b>ИНДИВИДУАЛЬНОЕ ЗАНЯТИЕ</b>\n\n` +
-        `💃 <b>${draft.title}</b>\n` +
-        `📌 ${draft.description}\n\n` +
+        `💃 <b>${escapeHtml(draft.title || '')}</b>\n` +
+        `📌 ${escapeHtml(draft.description || '')}\n\n` +
         `📅 <b>Доступное время:</b>\n` +
         `⏰ ${draft.schedule}\n` +
         `⏱ Длительность: <b>${durationText}</b>\n\n` +
@@ -769,22 +781,23 @@ export class AdminAddProgramHandler {
         `Создать занятие?`;
     } else if (draft.type === "intensive" && this.intensiveTimes[chatId]) {
       const [year, month, day] = draft.start_date!.split("-").map(Number);
-      const startDate = new Date(year, month - 1, day);
+      const startDate = new Date(Date.UTC(year, month - 1, day));
 
       if (draft.group_link) {
         msg += `🔗 <a href="${draft.group_link}">Ссылка на чат группы</a>\n`;
       }
 
       msg =
-        `💃 <b>${draft.title}</b>\n` +
-        `📌 ${draft.description}\n\n` +
+        `💃 <b>${escapeHtml(draft.title || '')}</b>\n` +
+        `📌 ${escapeHtml(draft.description || '')}\n\n` +
         `📅 Старт: <b>${draft.start_date}</b>\n`;
 
       msg += `📆 <b>Расписание:</b>\n`;
       for (let i = 0; i < this.intensiveDays[chatId]; i++) {
         const dayDate = new Date(startDate);
-        dayDate.setDate(startDate.getDate() + i);
+        dayDate.setUTCDate(startDate.getUTCDate() + i);
         const dayLabel = dayDate.toLocaleDateString("ru-RU", {
+        timeZone: "UTC",
           weekday: "long",
           day: "numeric",
           month: "long",
@@ -799,8 +812,8 @@ export class AdminAddProgramHandler {
         `Создать занятие?`;
     } else {
       msg =
-        `💃 <b>${draft.title}</b>\n` +
-        `📌 ${draft.description}\n\n` +
+        `💃 <b>${escapeHtml(draft.title || '')}</b>\n` +
+        `📌 ${escapeHtml(draft.description || '')}\n\n` +
         `📅 Старт: <b>${draft.start_date}</b>\n` +
         `⏰ ${draft.schedule}\n` +
         `⏱ Длительность: <b>${durationText}</b>\n\n` +
@@ -847,67 +860,31 @@ export class AdminAddProgramHandler {
       return;
     }
 
-    // Сохраняем scheduleDetails отдельно для создания сессий
-    const scheduleDetails = draft.scheduleDetails;
+    const { scheduleDetails, ...programData } = draft;
+    const sessions: { date: string; time: string }[] = [];
 
-    // Создаём копию черновика без scheduleDetails для сохранения в БД
-    const { scheduleDetails: _, ...programData } = draft;
-
-    // 1) создаём программу (без scheduleDetails)
-    const created = await this.programService.createProgram(programData);
-
-    // 2) если это open_group → генерируем реальные занятия
-    if (draft.type === "open_group" && draft.start_date && draft.schedule) {
-      const sessions = generateSessions(draft.start_date, draft.schedule);
-      await this.programService.createSessions(created.id, sessions);
-    }
-
-    // 3) если это интенсив → создаём сессии для каждого дня
-    if (draft.type === "intensive" && draft.start_date && draft.end_date) {
-      const days = this.intensiveDays[chatId];
-      const times = this.intensiveTimes[chatId];
-      const sessions = [];
-
-      for (let i = 0; i < days; i++) {
-        const d = new Date(draft.start_date!);
-        d.setDate(d.getDate() + i);
-        sessions.push({
-          date: d.toISOString().split("T")[0],
-          time: times[i],
-          duration_minutes: draft.duration_minutes,
-        });
-      }
-
-      await this.programService.createSessions(created.id, sessions);
-    }
-
-    // 4) для открытых групп с детальным расписанием (разная длительность)
-    if (draft.type === "open_group" && draft.start_date && scheduleDetails && scheduleDetails.length > 0) {
-      const sessions = [];
-      const startDate = new Date(draft.start_date);
-
-      // Для каждого дня создаём сессии на 4 недели вперёд
-      for (let week = 0; week < 4; week++) {
-        for (const entry of scheduleDetails) {
-          // Вычисляем дату для конкретного дня недели
-          const sessionDate = this.getNextDateForDay(startDate, entry.day, week);
-          if (sessionDate) {
-            sessions.push({
-              date: sessionDate.toISOString().split('T')[0],
-              time: entry.time,
-              duration_minutes: entry.duration
-            });
+    if (draft.type === 'open_group' && draft.start_date) {
+      if (scheduleDetails?.length) {
+        const start = new Date(draft.start_date);
+        for (let week = 0; week < 4; week++) {
+          for (const entry of scheduleDetails) {
+            const date = this.getNextDateForDay(start, entry.day, week);
+            if (date) sessions.push({ date: date.toISOString().slice(0, 10), time: entry.time });
           }
         }
+      } else if (draft.schedule) {
+        sessions.push(...generateSessions(draft.start_date, draft.schedule));
       }
-
-      await this.programService.createSessions(created.id, sessions);
     }
-
-    // 5) для индивидуальных занятий не создаем фиксированные сессии
-    if (draft.type === "individual") {
-      console.log(`✅ Индивидуальное занятие создано без фиксированных сессий`);
+    if (draft.type === 'intensive' && draft.start_date) {
+      const times = this.intensiveTimes[chatId] ?? [];
+      for (let day = 0; day < this.intensiveDays[chatId]; day++) {
+        const date = new Date(draft.start_date);
+        date.setUTCDate(date.getUTCDate() + day);
+        sessions.push({ date: date.toISOString().slice(0, 10), time: times[day] });
+      }
     }
+    await this.programService.createProgram(programData, sessions);
 
     // очищаем черновик
     delete this.drafts[chatId];
@@ -1243,6 +1220,7 @@ export class AdminAddProgramHandler {
     }
 
     if (data === "group_link_skip") {
+      if (!this.drafts[chatId] || this.steps[chatId] !== "group_link") return;
       this.drafts[chatId].group_link = null;
       this.steps[chatId] = "confirm";
       await this.showPreview(chatId);
@@ -1319,11 +1297,12 @@ export class AdminAddProgramHandler {
     }
 
     const [y, m, d] = this.drafts[chatId].start_date!.split("-").map(Number);
-    const startDate = new Date(y, m - 1, d);
+    const startDate = new Date(Date.UTC(y, m - 1, d));
     const sessionDate = new Date(startDate);
-    sessionDate.setDate(startDate.getDate() + dayIndex);
+    sessionDate.setUTCDate(startDate.getUTCDate() + dayIndex);
 
     const label = sessionDate.toLocaleDateString("ru-RU", {
+        timeZone: "UTC",
       weekday: "long",
       day: "numeric",
       month: "long",
@@ -1395,16 +1374,17 @@ export class AdminAddProgramHandler {
     }
 
     // сохраняем время для текущего дня
-    this.intensiveTimes[chatId].push(time);
+    this.intensiveTimes[chatId].push(time.padStart(5, "0"));
 
     // Вычисляем дату для текущего дня
     const [y, m, d] = this.drafts[chatId].start_date!.split("-").map(Number);
-    const startDate = new Date(y, m - 1, d);
+    const startDate = new Date(Date.UTC(y, m - 1, d));
     const currentDate = new Date(startDate);
-    currentDate.setDate(startDate.getDate() + index);
+    currentDate.setUTCDate(startDate.getUTCDate() + index);
 
     // Форматируем дату для отображения
     const dateLabel = currentDate.toLocaleDateString("ru-RU", {
+        timeZone: "UTC",
       weekday: "long",
       day: "numeric",
       month: "long",
@@ -1439,8 +1419,9 @@ export class AdminAddProgramHandler {
     let scheduleText = "📆 <b>Расписание:</b>\n";
     for (let i = 0; i < totalDays; i++) {
       const dayDate = new Date(startDate);
-      dayDate.setDate(startDate.getDate() + i);
+      dayDate.setUTCDate(startDate.getUTCDate() + i);
       const dayLabel = dayDate.toLocaleDateString("ru-RU", {
+        timeZone: "UTC",
         weekday: "long",
         day: "numeric",
         month: "long",
@@ -1491,11 +1472,11 @@ export class AdminAddProgramHandler {
     if (targetDay === undefined) return null;
 
     const result = new Date(startDate);
-    result.setDate(startDate.getDate() + (weekOffset * 7));
+    result.setUTCDate(startDate.getUTCDate() + (weekOffset * 7));
 
     // Находим ближайший целевой день недели
-    while (result.getDay() !== targetDay) {
-      result.setDate(result.getDate() + 1);
+    while (result.getUTCDay() !== targetDay) {
+      result.setUTCDate(result.getUTCDate() + 1);
     }
 
     return result;

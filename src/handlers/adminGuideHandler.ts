@@ -1,323 +1,163 @@
-import TelegramBot from 'node-telegram-bot-api';
+import type TelegramBot from 'node-telegram-bot-api';
+import type { TelegramClient } from '../bot/telegramClient';
 import { GuideService } from '../database/services/GuideService';
 import { AdminService } from '../database/services/AdminService';
+import { buttonLabel } from '../utils/keyboards';
 import { escapeHtml } from '../utils/formatters';
+import { isPrivateChat, isTelegramId } from '../utils/telegramIdentity';
+
+type Category = 'shoes' | 'equipment' | 'general';
+const categories: Record<Category, string> = { shoes: 'Туфли', equipment: 'Одежда', general: 'Общее' };
+
+interface Draft {
+  id?: number;
+  title?: string;
+  category?: Category;
+  content?: string;
+  categoryMessageId?: number;
+  previewMessageId?: number;
+}
 
 export class AdminGuideHandler {
-  private addingGuideMode = false;
-  private editingGuideId: number | null = null;
-  private addingLinksMode = false;
-  private guideData: Partial<any> = {};
-  
-    isAddingLinksMode(chatId?: number): boolean {
-      return this.addingLinksMode;
-    }
+  private draft: Draft | undefined;
+
   constructor(
-    private bot: TelegramBot,
+    private bot: TelegramClient,
     private guideService: GuideService,
-    private adminService: AdminService
-  ) { }
-
-  private async checkAccess(chatId: number, userId?: number): Promise<boolean> {
-    if (!userId) {
-      await this.bot.sendMessage(chatId, '❌ Пользователь не найден');
-      return false;
-    }
-
-    const isAdmin = await this.adminService.isAdmin(userId);
-    if (!isAdmin) {
-      await this.bot.sendMessage(chatId, '⛔ Нет доступа');
-      return false;
-    }
-
-    return true;
-  }
+    private adminService: AdminService,
+  ) {}
 
   async showGuidesMenu(chatId: number, userId?: number): Promise<void> {
-    console.log(`📚 Showing guides menu for chat ${chatId}, user ${userId}`);
-
-    if (!await this.checkAccess(chatId, userId)) return;
-
-    const guides = await this.guideService.getAll();
-    console.log(`Found ${guides.length} guides`);
-
-    let message = '📚 <b>Управление гайдами</b>\n\n';
-
-    if (guides.length === 0) {
-      message += 'Пока нет созданных гайдов';
-    } else {
-      message += 'Существующие гайды:\n';
-      guides.forEach((g, i) => {
-        message += `${i + 1}. ${escapeHtml(g.title)} [${g.category}]\n`;
-      });
-    }
-
-    const keyboard = {
-      inline_keyboard: [
-        [{ text: '➕ Создать новый гайд', callback_data: 'admin_guide_create' }],
-        ...guides.map(g => ([
-          { text: `✏️ ${g.title}`, callback_data: `admin_guide_edit_${g.id}` },
-          { text: '🗑', callback_data: `admin_guide_delete_${g.id}` }
-        ])),
-        [{ text: '🔙 Назад в админку', callback_data: 'admin_panel' }]
-      ]
-    };
-
-    await this.bot.sendMessage(chatId, message, {
-      parse_mode: 'HTML',
-      reply_markup: keyboard
+    if (chatId !== userId || !this.adminService.isAdmin(chatId)) return;
+    const guides = await this.guideService.getAllForAdmin();
+    const rows: TelegramBot.InlineKeyboardButton[][] = guides.map(guide => guide.is_published ? [
+      { text: buttonLabel(guide.title, 28), callback_data: `admin_guide_edit_${guide.id}` },
+      { text: 'Снять с публикации', callback_data: `admin_guide_delete_${guide.id}` },
+    ] : [
+      { text: `Восстановить · ${buttonLabel(guide.title, 26)}`, callback_data: `admin_guide_publish_${guide.id}` },
+    ]);
+    rows.unshift([{ text: 'Создать гайд', callback_data: 'admin_guide_create' }]);
+    rows.push([{ text: '← Админка', callback_data: 'admin_panel' }]);
+    await this.bot.sendMessage(chatId, '📚 <b>Гайды</b>\n\nВыбери гайд, чтобы изменить его текст.', {
+      parse_mode: 'HTML', reply_markup: { inline_keyboard: rows },
     });
   }
 
-  async startCreateGuide(chatId: number): Promise<void> {
-    this.addingGuideMode = true;
-    this.guideData = {};
-
-    const keyboard = {
-      inline_keyboard: [
-        [{ text: '❌ Отмена', callback_data: 'admin_guide_cancel' }]
-      ]
-    };
-
-    await this.bot.sendMessage(
-      chatId,
-      '📝 <b>Создание нового гайда</b>\n\n' +
-      'Шаг 1: Введи название гайда\n' +
-      'Например: "Как выбрать танцевальные туфли"',
-      {
-        parse_mode: 'HTML',
-        reply_markup: keyboard
-      }
-    );
+  resetDraft(): void {
+    this.draft = undefined;
   }
 
   async handleGuideInput(chatId: number, text: string): Promise<boolean> {
-    console.log(`📝 handleGuideInput START:`, {
-      addingGuideMode: this.addingGuideMode,
-      hasTitle: !!this.guideData.title,
-      hasCategory: !!this.guideData.category,
-      hasContent: !!this.guideData.content,
-      text: text
-    });
-
-    if (!this.addingGuideMode) {
-      console.log('📝 Not in guide mode');
-      return false;
-    }
-
-    // Шаг 1: ввод названия
-    if (!this.guideData.title) {
-      console.log('📝 STEP 1: Setting title');
-      this.guideData.title = text;
-
-      await this.bot.sendMessage(
-        chatId,
-        'Шаг 2: Выбери категорию:',
-        {
-          reply_markup: {
-            inline_keyboard: [
-              [{ text: '👠 Обувь', callback_data: 'guide_category_shoes' }],
-              [{ text: '👗 Одежда', callback_data: 'guide_category_equipment' }],
-              [{ text: '📋 Общее', callback_data: 'guide_category_general' }]
-            ]
-          }
-        }
-      );
-      return true;
-    }
-
-    // Шаг 3: ввод содержания (после выбора категории)
-    if (!this.guideData.content) {
-      console.log('📝 STEP 3: Setting content');
-      this.guideData.content = text;
-
-      // Сразу создаём гайд
-      await this.finishGuideCreation(chatId);
-      return true;
-    }
-
-    console.log('📝 Already have title, category and content, ignoring:', text);
-    return false;
-  }
-
-  async finishGuideCreation(chatId: number): Promise<void> {
-    try {
-      console.log('📝 Finishing guide creation with data:', this.guideData);
-
-      await this.guideService.create({
-        title: this.guideData.title!,
-        content: this.guideData.content || '',
-        links: [], // больше не используем отдельные ссылки, всё в content
-        category: this.guideData.category || 'general',
-        is_published: true,
-        sort_order: 0
-      });
-
-      await this.bot.sendMessage(
-        chatId,
-        '✅ Гайд успешно создан!',
-        {
-          reply_markup: {
-            inline_keyboard: [
-              [{ text: '📚 Управление гайдами', callback_data: 'admin_guides' }]
-            ]
-          }
-        }
-      );
-
-      this.addingGuideMode = false;
-      this.guideData = {};
-    } catch (error) {
-      console.error('Error creating guide:', error);
-      await this.bot.sendMessage(chatId, '❌ Ошибка при создании гайда');
-    }
-  }
-
-  async deleteGuide(chatId: number, guideId: number, userId?: number): Promise<void> {
-    if (!await this.checkAccess(chatId, userId)) return;
-
-    try {
-      await this.guideService.delete(guideId);
-      await this.bot.sendMessage(chatId, '✅ Гайд удален');
-      await this.showGuidesMenu(chatId, userId);
-    } catch (error) {
-      console.error('Error deleting guide:', error);
-      await this.bot.sendMessage(chatId, '❌ Ошибка при удалении гайда');
-    }
-  }
-
-    async handleGuideLinks(chatId: number, text: string): Promise<void> {
-      if (!this.addingLinksMode) {
-        console.log('📝 Not in links mode');
-        return;
-      }
-
-      if (text.toLowerCase() === 'готово') {
-        await this.finishGuideCreation(chatId);
-        return;
-      }
-
-      if (!this.guideData.links) {
-        this.guideData.links = [];
-      }
-
-      const parts = text.split('|').map(p => p.trim());
-      if (parts.length >= 2) {
-        const link = {
-          title: parts[0],
-          url: parts[1],
-          price: parts[2] || null
-        };
-
-        this.guideData.links.push(link);
-
-        await this.bot.sendMessage(
-          chatId,
-          `✅ Добавлено: ${link.title}\n\nМожешь добавить еще или нажми "Готово"`,
-          {
-            reply_markup: {
-              inline_keyboard: [
-                [{ text: '✅ Готово', callback_data: 'guide_links_done' }]
-              ]
-            }
-          }
-        );
+    const draft = this.draft;
+    if (!draft || !this.adminService.isAdmin(chatId)) return false;
+    const value = text.trim();
+    if (!draft.title) {
+      if (!value || value.length > 100) {
+        await this.bot.sendMessage(chatId, 'Напиши название длиной до 100 символов.');
       } else {
-        await this.bot.sendMessage(
-          chatId,
-          '❌ Неправильный формат. Используй: Название | URL | Цена (опционально)\n\n' +
-          'Пример: Туфли Capezio | https://www.wildberries.ru/catalog/... | 6000₽'
-        );
+        draft.title = value;
+        const rows = (Object.keys(categories) as Category[]).map(category => [
+          { text: categories[category], callback_data: `guide_category_${category}` },
+        ]);
+        rows.push([{ text: 'Отмена', callback_data: 'admin_guide_cancel' }]);
+        const prompt = await this.bot.sendMessage(chatId, 'Выбери категорию гайда.', {
+          reply_markup: { inline_keyboard: rows },
+        });
+        draft.categoryMessageId = prompt.message_id;
       }
+      return true;
     }
+
+    if (!draft.id && !draft.category) {
+      await this.bot.sendMessage(chatId, 'Сначала выбери категорию кнопкой выше.');
+    } else if (!value || value.length > 2500) {
+      await this.bot.sendMessage(chatId, 'Текст гайда должен быть от 1 до 2500 символов.');
+    } else {
+      draft.content = escapeHtml(value);
+      const preview = await this.bot.sendMessage(chatId, `<b>${escapeHtml(draft.title)}</b>\n\n${draft.content}`, {
+        parse_mode: 'HTML', disable_web_page_preview: true,
+        reply_markup: { inline_keyboard: [
+          [{ text: draft.id ? 'Сохранить изменения' : 'Опубликовать', callback_data: 'admin_guide_save' }],
+          [{ text: 'Отмена', callback_data: 'admin_guide_cancel' }],
+        ] },
+      });
+      draft.previewMessageId = preview.message_id;
+    }
+    return true;
+  }
+
+  private async askForContent(chatId: number): Promise<void> {
+    await this.bot.sendMessage(chatId, 'Пришли текст гайда. Можно добавить ссылки.', {
+      reply_markup: { inline_keyboard: [[{ text: 'Отмена', callback_data: 'admin_guide_cancel' }]] },
+    });
+  }
 
   async handleCallback(query: TelegramBot.CallbackQuery): Promise<void> {
-    const data = query.data!;
-    const chatId = query.message!.chat.id;
-    const userId = query.from.id;
-
-    console.log(`📚 AdminGuideHandler handling callback: ${data}`);
-
-    try {
-      if (data === 'admin_guides') {
-        console.log('📚 Showing guides menu');
-        await this.showGuidesMenu(chatId, userId);
-        await this.bot.answerCallbackQuery(query.id);
+    const { message, from, data } = query;
+    if (!data || !message || !isPrivateChat(message.chat, from) || !this.adminService.isAdmin(from.id)) return;
+    const chatId = message.chat.id;
+    if (data === 'admin_guide_create') {
+      this.draft = {};
+      await this.bot.sendMessage(chatId, 'Напиши название нового гайда.', {
+        reply_markup: { inline_keyboard: [[{ text: 'Отмена', callback_data: 'admin_guide_cancel' }]] },
+      });
+    } else if (data === 'admin_guide_cancel') {
+      this.resetDraft();
+      await this.showGuidesMenu(chatId, from.id);
+    } else if (data.startsWith('guide_category_')) {
+      const category = data.slice('guide_category_'.length) as Category;
+      if (!this.draft?.id && this.draft?.title && !this.draft.content && this.draft.categoryMessageId === message.message_id &&
+        Object.prototype.hasOwnProperty.call(categories, category)) {
+        this.draft.category = category;
+        await this.askForContent(chatId);
+      }
+    } else if (data === 'admin_guide_save') {
+      const draft = this.draft;
+      if (!draft?.title || !draft.content || draft.previewMessageId !== message.message_id) {
+        await this.bot.sendMessage(chatId, 'Черновик устарел. Открой нужный гайд заново.');
         return;
       }
-
-      if (data === 'admin_guide_create') {
-        console.log('📚 Creating new guide');
-        this.addingGuideMode = true;
-        this.guideData = {};
-        await this.startCreateGuide(chatId);
-        await this.bot.answerCallbackQuery(query.id);
+      if (draft.id) {
+        await this.guideService.update(draft.id, { content: draft.content, updated_at: new Date().toISOString() });
+      } else if (draft.category) {
+        await this.guideService.create({
+          title: draft.title, content: draft.content, category: draft.category,
+          links: [], is_published: true, sort_order: 0,
+        });
+      }
+      this.resetDraft();
+      await this.showGuidesMenu(chatId, from.id);
+    } else {
+      const action = /^admin_guide_(edit|delete|unpublish|publish)_(\d+)$/.exec(data);
+      if (!action) return;
+      const guideId = Number(action[2]);
+      if (!isTelegramId(guideId)) return;
+      const guide = await this.guideService.getById(guideId);
+      if (action[1] === 'publish' && guide && !guide.is_published) {
+        await this.guideService.update(guideId, { is_published: true, updated_at: new Date().toISOString() });
+        this.resetDraft();
+        await this.showGuidesMenu(chatId, from.id);
         return;
       }
-
-      if (data.startsWith('guide_category_')) {
-        const category = data.replace('guide_category_', '');
-        console.log(`📝 STEP 2: Category selected: ${category}`);
-
-        this.guideData.category = category;
-
-        await this.bot.answerCallbackQuery(query.id);
-
-        await this.bot.sendMessage(
-          chatId,
-          '📝 <b>Шаг 3: Напиши содержание гайда</b>\n\n' +
-          'Ты можешь использовать любой текст, вставлять ссылки, описания цен и т.д.\n\n' +
-          'Например:\n' +
-          '🎯 Туфли для начинающих:\n' +
-          'https://www.wildberries.ru/catalog/...\n' +
-          'Цена: около 5000₽\n\n' +
-          '💃 Туфли для профи:\n' +
-          'https://www.wildberries.ru/catalog/...\n' +
-          'Цена: около 10000₽\n\n' +
-          '👇 Введи текст сейчас:',
-          {
-            parse_mode: 'HTML',
-            reply_markup: {
-              inline_keyboard: [
-                [{ text: '❌ Отмена', callback_data: 'admin_guide_cancel' }]
-              ]
-            }
-          }
-        );
+      if (!guide?.is_published || action[1] === 'publish') {
+        await this.showGuidesMenu(chatId, from.id);
         return;
       }
-
-      if (data === 'admin_guide_cancel') {
-        console.log('📝 Cancelling guide creation');
-        this.addingGuideMode = false;
-        this.guideData = {};
-        await this.bot.sendMessage(chatId, '❌ Создание гайда отменено');
-        await this.showGuidesMenu(chatId, userId);
-        await this.bot.answerCallbackQuery(query.id);
-        return;
+      if (action[1] === 'edit') {
+        this.draft = { id: guideId, title: guide.title };
+        await this.askForContent(chatId);
+      } else if (action[1] === 'delete') {
+        await this.bot.sendMessage(chatId, `Снять гайд «${guide.title}» с публикации?`, {
+          reply_markup: { inline_keyboard: [
+            [{ text: 'Да, снять с публикации', callback_data: `admin_guide_unpublish_${guideId}` }],
+            [{ text: 'Отмена', callback_data: 'admin_guides' }],
+          ] },
+        });
+      } else {
+        await this.guideService.update(guideId, { is_published: false, updated_at: new Date().toISOString() });
+        this.resetDraft();
+        await this.showGuidesMenu(chatId, from.id);
       }
-
-      if (data.startsWith('admin_guide_edit_')) {
-        const guideId = parseInt(data.replace('admin_guide_edit_', ''));
-        console.log(`📝 Editing guide ${guideId}`);
-        await this.bot.answerCallbackQuery(query.id, { text: 'Редактирование пока не реализовано' });
-        return;
-      }
-
-      if (data.startsWith('admin_guide_delete_')) {
-        const guideId = parseInt(data.replace('admin_guide_delete_', ''));
-        console.log(`📝 Deleting guide ${guideId}`);
-        await this.deleteGuide(chatId, guideId, userId);
-        await this.bot.answerCallbackQuery(query.id);
-        return;
-      }
-
-      console.log(`📝 Unknown callback: ${data}`);
-      await this.bot.answerCallbackQuery(query.id, { text: '⚠️ Неизвестная команда' });
-
-    } catch (error) {
-      console.error('Error in AdminGuideHandler callback:', error);
-      await this.bot.answerCallbackQuery(query.id, { text: '❌ Ошибка' });
     }
   }
 }

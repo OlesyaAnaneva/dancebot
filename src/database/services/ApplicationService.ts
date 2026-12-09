@@ -2,36 +2,50 @@ import { supabase } from '../supabase';
 import { Application, ApplicationWithRelations } from '../models/Application';
 
 export class ApplicationService {
-  async create(
-    data: Omit<Application, 'id' | 'created_at' | 'updated_at'>
-  ): Promise<Application | null> {
-    const { data: application } = await supabase
-      .from('applications')
-      .insert({
-        ...data,
-        status: 'pending',
-        session_ids: data.session_ids || null,
-        created_at: new Date().toISOString(),
-        updated_at: new Date().toISOString(),
-      })
-      .select()
-      .single();
-
-    return application as Application | null;
+  async reserve(data: Omit<Application, 'id' | 'created_at' | 'updated_at'>): Promise<Application> {
+    const { data: result, error } = await supabase.rpc('dancebot_reserve_payment', { p_application: data });
+    if (error) throw error;
+    return result;
   }
 
-  async getPending(): Promise<ApplicationWithRelations[]> {
-    const { data } = await supabase
-      .from('applications')
-      .select(`
-        *,
-        programs:programs(id, title, type, price, max_participants, current_participants),
-        users:users(telegram_id, username)
-      `)
-      .eq('status', 'pending')
-      .order('created_at', { ascending: false });
+  async reportPayment(id: number, userId: number): Promise<{ application: Application; changed: boolean }> {
+    const { data, error } = await supabase.rpc('dancebot_report_payment', {
+      p_application_id: id, p_user_id: userId,
+    });
+    if (error) throw error;
+    return data;
+  }
 
-    return data as ApplicationWithRelations[] || [];
+  async releaseReservation(id: number, userId: number): Promise<boolean> {
+    const { data, error } = await supabase.rpc('dancebot_release_reservation', {
+      p_application_id: id, p_user_id: userId,
+    });
+    if (error) throw error;
+    return data === true;
+  }
+
+  async getPending(page: number, pageSize: number): Promise<{ applications: ApplicationWithRelations[]; count: number }> {
+    const { data, count, error } = await supabase
+      .from('applications')
+      .select('*, programs:programs(id, title, type, price, max_participants, current_participants)', { count: 'exact' })
+      .in('status', ['pending', 'approved'])
+      .or('payment_hold_until.is.null,payment_reported_at.not.is.null')
+      .order('created_at')
+      .order('id')
+      .range(page * pageSize, (page + 1) * pageSize - 1);
+    if (error) throw error;
+    return { applications: (data ?? []) as ApplicationWithRelations[], count: count ?? 0 };
+  }
+
+  async getForUser(id: number, userId: number): Promise<ApplicationWithRelations | null> {
+    const { data, error } = await supabase
+      .from('applications')
+      .select('*, programs(*)')
+      .eq('id', id)
+      .eq('user_id', userId)
+      .maybeSingle();
+    if (error) throw error;
+    return data as ApplicationWithRelations | null;
   }
 
   async getById(id: number): Promise<ApplicationWithRelations | null> {
@@ -56,7 +70,7 @@ export class ApplicationService {
     try {
       const { data: prog } = await supabase
         .from('programs')
-        .select('id, title, type, price, max_participants, current_participants')
+        .select('id, title, type, price, max_participants, current_participants, schedule, group_link')
         .eq('id', (application as any).program_id)
         .single();
 
@@ -83,24 +97,17 @@ export class ApplicationService {
     return application as ApplicationWithRelations;
   }
 
-  async updateStatus(id: number, status: Application['status'], adminNotes?: string): Promise<Application | null> {
+  async reject(id: number, adminNotes?: string): Promise<boolean> {
     const { data, error } = await supabase
       .from('applications')
-      .update({
-        status,
-        admin_notes: adminNotes,
-        updated_at: new Date().toISOString()
-      })
+      .update({ status: 'rejected', admin_notes: adminNotes, updated_at: new Date().toISOString() })
       .eq('id', id)
-      .select()
-      .single();
-
-    if (error) {
-      console.error('Error updating application status:', error);
-      return null;
-    }
-
-    return data as Application | null;
+      .in('status', ['pending', 'approved'])
+      .or('payment_hold_until.is.null,payment_reported_at.not.is.null')
+      .select('id')
+      .maybeSingle();
+    if (error) throw error;
+    return data !== null;
   }
 
   async getStats(): Promise<{
@@ -120,59 +127,39 @@ export class ApplicationService {
     }
 
     const total = data.length;
-    const pending = data.filter(a => a.status === 'pending').length;
+    const pending = data.filter(a => ['pending', 'approved'].includes(a.status) && (!a.payment_hold_until || a.payment_reported_at)).length;
     const approved = data.filter(a => a.status === 'approved').length;
     const paid = data.filter(a => a.status === 'paid').length;
     const rejected = data.filter(a => a.status === 'rejected').length;
-    const totalAmount = data.reduce((sum, app) => sum + (app.amount || 0), 0);
+    const totalAmount = data.filter(a => a.status === 'paid').reduce((sum, app) => sum + (app.amount || 0), 0);
 
     return { total, pending, approved, paid, rejected, totalAmount };
   }
 
-  async getUserApplications(userId: number): Promise<ApplicationWithRelations[]> {
-    const { data } = await supabase
-      .from('applications')
-      .select(`
-        *,
-        programs:programs(id, title, type, start_date, end_date)
-      `)
-      .eq('user_id', userId)
-      .order('created_at', { ascending: false });
-
-    return data as ApplicationWithRelations[] || [];
-  }
-
-  async getPendingByUserId(userId: number) {
+  async getUserApplications(userId: number, page: number, pageSize: number): Promise<ApplicationWithRelations[]> {
     const { data, error } = await supabase
-      .from("applications")
-      .select("*, programs(*)")
-      .eq("user_id", userId)
-      .eq("status", "pending");
-
+      .from('applications')
+      .select('*, programs(*)')
+      .eq('user_id', userId)
+      .neq('status', 'paid')
+      .order('id', { ascending: false })
+      .range(page * pageSize, (page + 1) * pageSize);
     if (error) throw error;
-    return data || [];
+    return (data ?? []) as ApplicationWithRelations[];
   }
 
-  async attachSelectedSessions(bookingId: number, sessionIds: number[]) {
-
-    console.log("🔥 attachSelectedSessions:", bookingId, sessionIds);
-
-    const inserts = sessionIds.map(id => ({
-      booking_id: bookingId,
-      session_id: id
-    }));
-
-    const { error } = await supabase
-      .from("booking_sessions")
-      .insert(inserts);
-
-    if (error) {
-      console.error("❌ booking_sessions insert error:", error);
-      throw error;
-    }
-
-    console.log("✅ booking_sessions inserted!");
+  async getOpenForProgram(userId: number, programId: number): Promise<Application | null> {
+    const { data, error } = await supabase
+      .from('applications')
+      .select('*')
+      .eq('user_id', userId)
+      .eq('program_id', programId)
+      .in('status', ['pending', 'approved'])
+      .or(`payment_hold_until.is.null,payment_reported_at.not.is.null,payment_hold_until.gt.${new Date().toISOString()}`)
+      .order('id', { ascending: false })
+      .limit(1)
+      .maybeSingle();
+    if (error) throw error;
+    return data as Application | null;
   }
-
-
 }

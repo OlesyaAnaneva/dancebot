@@ -1,34 +1,47 @@
-import TelegramBot from 'node-telegram-bot-api';
+import type TelegramBot from 'node-telegram-bot-api';
+import type { TelegramClient } from '../bot/telegramClient';
 import { ApplicationService } from '../database/services/ApplicationService';
-import { ProgramService } from '../database/services/ProgramService';
+import { AvailableSession, ProgramService } from '../database/services/ProgramService';
 import { UserService } from '../database/services/UserService';
 import { NotificationService } from '../database/services/NotificationService';
-import { formatCurrency, formatDate, formatSchedule } from '../utils/formatters';
+import { escapeHtml, formatCurrency, formatDate, formatSchedule } from '../utils/formatters';
 import { BookingService } from '../database/services/BookingService';
+import { Program } from '../database/models/Program';
+import { bookingErrorMessage, formatStudioDeadline, isLatePayment, isProgramOpen, isUpcomingSession, paymentState } from '../utils/bookingRules';
+import { Application } from '../database/models/Application';
+import { isTelegramId } from '../utils/telegramIdentity';
+import { config } from '../config';
+
+const contactKeyboard: TelegramBot.ReplyKeyboardMarkup = {
+  keyboard: [[{ text: '📱 Отправить номер', request_contact: true }]],
+  resize_keyboard: true,
+  one_time_keyboard: true,
+};
 
 // Простая система состояний в памяти (можно заменить на Redis)
 interface BookingSession {
   chatId: number;
   programId: number;
-  step: 'contact' | 'notes' | 'payment' | 'summary' | 'choose_date' | 'choose_dates_full';
-  pickerMessageId?: number; // ✅ добавили
+  step: 'option' | 'contact' | 'notes' | 'choose_date' | 'choose_dates_full';
+  optionMessageId?: number;
+  pickerMessageId?: number;
+  datesPage?: number;
+  notesMessageId?: number;
+  contactMessageId?: number;
   data: {
     userId?: number;
     notes?: string;
-    paymentMethod?: string;
     selectedOption?: 'single' | 'full';
     sessionId?: number;
     selectedSessions?: number[]; // ✅ выбранные занятия
-    sessionIds?: number[];
   };
 }
 
 export class BookingHandler {
   private sessions = new Map<number, BookingSession>();
-  private selectedFullSessions: Record<number, number[]> = {};
 
   constructor(
-    private bot: TelegramBot,
+    private bot: TelegramClient,
     private applicationService: ApplicationService,
     private programService: ProgramService,
     private userService: UserService,
@@ -48,7 +61,7 @@ export class BookingHandler {
       }
 
       // ✅ ПРОВЕРКА 1: программа должна быть активной
-      if (program.status === 'deleted' || program.status === 'inactive') {
+      if (!isProgramOpen(program)) {
         await this.bot.sendMessage(
           chatId,
           '⚠️ Эта программа уже завершена или неактивна.\n\n' +
@@ -88,8 +101,12 @@ export class BookingHandler {
         return;
       }
 
-      const freeSpots = program.max_participants - program.current_participants;
-      if (freeSpots <= 0) {
+      const existing = await this.applicationService.getOpenForProgram(dbUser.id, program.id);
+      if (existing) {
+        await this.showPaymentCard(chatId, existing, program.title, program.schedule);
+        return;
+      }
+      if (program.type !== 'open_group' && program.current_participants >= program.max_participants) {
         await this.bot.sendMessage(
           chatId,
           '😔 Все места заняты. Вы можете записаться на другую программу'
@@ -100,88 +117,46 @@ export class BookingHandler {
       this.sessions.set(chatId, {
         chatId,
         programId,
-        step: 'contact',
+        step: program.type === 'open_group' ? 'option' : 'contact',
         data: {
           userId: user.id
         }
       });
 
-      if (program.type === 'open_group' && program.single_price) {
-        await this.showOpenGroupOptions(chatId, program, dbUser);
-        return;
+      if (program.type === 'open_group') {
+        await this.showOpenGroupOptions(chatId, program);
+      } else {
+        await this.askForContact(chatId, program);
       }
-
-      await this.askForContact(chatId, program, dbUser);
-    } catch (error) {
-      console.error('Start booking error:', error);
+    } catch {
+      console.error('Could not start booking');
       await this.bot.sendMessage(chatId, '❌ Ошибка при начале записи');
     }
   }
 
-  // Handle option selection for open groups (callback from inline keyboard)
-  async handleOpenGroupOption(chatId: number, option: 'single' | 'full', programId: number, user: TelegramBot.User): Promise<void> {
-    try {
-      const session = this.sessions.get(chatId);
-      if (!session) {
-        // If there's no session, initialize one so flow can continue
-        this.sessions.set(chatId, {
-          chatId,
-          programId,
-          step: 'contact',
-          data: { selectedOption: option }
-        });
-      } else {
-        session.data.selectedOption = option;
-        session.data.userId = user.id;
-        this.sessions.set(chatId, session);
-      }
-
-      // Ensure we have program and user in DB
-      const program = await this.programService.getById(programId);
-      if (!program) {
-        await this.bot.sendMessage(chatId, '❌ Программа не найдена');
-        return;
-      }
-
-      // Ensure user exists in DB (create if missing)
-      const dbUser = await this.userService.getOrCreate(user);
-
-      // Continue booking flow by asking for contact
-      await this.askForContact(chatId, program, dbUser);
-    } catch (error) {
-      console.error('handleOpenGroupOption error:', error);
-      await this.bot.sendMessage(chatId, '❌ Ошибка при выборе варианта записи');
-    }
-  }
-
-  private async showOpenGroupOptions(chatId: number, program: any, user: any): Promise<void> {
+  private async showOpenGroupOptions(chatId: number, program: Program): Promise<void> {
     const session = this.sessions.get(chatId);
     if (!session) return;
-
-    await this.bot.sendMessage(
-      chatId,
-      `🎪 <b>Открытая группа</b>\n\n` +
-      `Выберите вариант участия:\n\n` +
-      `1. <b>4 занятия (полный цикл)</b>\n` +
-      `   • Стоимость: ${formatCurrency(program.price)}\n\n` +
-      `2. <b>Разовое посещение</b>\n` +
-      `   • Стоимость: ${formatCurrency(program.single_price)}`,
+    const dates = (await this.programService.getSessionAvailability(program.id))
+      .filter(date => isUpcomingSession(date) && date.free_places > 0);
+    const options: TelegramBot.InlineKeyboardButton[][] = [];
+    if (program.single_price && dates.length) {
+      options.push([{ text: `Разовое · ${formatCurrency(program.single_price)}`, callback_data: `option_single_${program.id}` }]);
+    }
+    if (dates.length >= 4) {
+      options.push([{ text: `4 занятия · ${formatCurrency(program.price)}`, callback_data: `option_full_${program.id}` }]);
+    }
+    const message = await this.bot.sendMessage(chatId,
+      `<b>${escapeHtml(program.title)}</b>\n\n` +
+      (options.length ? 'Выбери формат. Даты можно посмотреть до отправки телефона.' : 'Сейчас нет свободных дат для записи.'),
       {
         parse_mode: 'HTML',
-        reply_markup: {
-          inline_keyboard: [
-            [
-              { text: '✅ 4 занятия', callback_data: `option_full_${program.id}` },
-              { text: '🎫 Разовое', callback_data: `option_single_${program.id}` }
-            ],
-            [{ text: '❌ Отмена', callback_data: 'booking_cancel' }]
-          ]
-        }
-      }
-    );
+        reply_markup: { inline_keyboard: [...options, [{ text: '← К занятиям', callback_data: 'booking_cancel' }]] },
+      });
+    session.optionMessageId = message.message_id;
   }
 
-  private async askForContact(chatId: number, program: any, user: any): Promise<void> {
+  private async askForContact(chatId: number, program: Program): Promise<void> {
     // Determine display price (for open_group, respect selectedOption if present in session)
     const session = this.sessions.get(chatId);
     let displayPrice = program.price;
@@ -189,320 +164,256 @@ export class BookingHandler {
       displayPrice = program.single_price;
     }
 
-    const message = `📝 <b>Запись на программу</b>\n\n` +
-      `<b>${program.title}</b>\n` +
-      `💰 <b>Стоимость:</b> ${formatCurrency(displayPrice)}\n\n` +
-      `👇 <b>Важно!</b> Пожалуйста, нажмите кнопку <b>"📱 Отправить номер"</b> ниже.\n` +
-      `Если вы введете номер вручную, бот не сможет продолжить.\n\n` +
-      `⚠️ <i>Нажимая «Отправить номер», вы соглашаетесь на обработку персональных данных.</i>`;
+    const title = `<b>${escapeHtml(program.title)}</b> · ${formatCurrency(displayPrice)}`;
+    const user = await this.userService.getByTelegramId(chatId);
+    if (session && user?.phone_verified_at && user.phone) {
+      const message = await this.bot.sendMessage(chatId, `${title}\n\nКакой номер оставить Ане для связи?`, {
+        parse_mode: 'HTML',
+        reply_markup: { inline_keyboard: [
+          [{ text: `Использовать номер •••• ${user.phone.slice(-4)}`, callback_data: 'booking_phone_saved' }],
+          [{ text: 'Отправить другой номер', callback_data: 'booking_phone_new' }],
+          [{ text: '← К занятиям', callback_data: 'booking_cancel' }],
+        ] },
+      });
+      session.contactMessageId = message.message_id;
+      return;
+    }
+    await this.showContactKeyboard(chatId, title);
+  }
 
-    await this.bot.sendMessage(chatId, message, {
-      parse_mode: 'HTML',
-      reply_markup: {
-        keyboard: [[{ text: '📱 Отправить номер', request_contact: true }]],
-        resize_keyboard: true,
-        one_time_keyboard: true
-      }
-    });
+  private async showContactKeyboard(chatId: number, title?: string): Promise<void> {
+    await this.bot.sendMessage(chatId, (title ? `${title}\n\n` : '') +
+      '📱 Отправь свой номер кнопкой ниже. Аня сможет связаться с тобой по поводу этой записи.\n\n' +
+      'Чтобы выйти из записи, отправь /start.', { parse_mode: 'HTML', reply_markup: contactKeyboard });
+  }
+
+  async useSavedPhone(chatId: number, messageId: number, useSaved: boolean): Promise<void> {
+    const session = this.sessions.get(chatId);
+    if (!session || session.step !== 'contact' || session.contactMessageId !== messageId) return;
+    const user = useSaved ? await this.userService.getByTelegramId(chatId) : undefined;
+    if (user?.phone_verified_at && user.phone) {
+      await this.showNotesPrompt(session);
+    } else {
+      await this.showContactKeyboard(chatId);
+    }
+    session.contactMessageId = undefined;
+    await this.bot.editMessageReplyMarkup({ inline_keyboard: [] }, {
+      chat_id: chatId, message_id: messageId,
+    }).catch(() => undefined);
   }
 
   async handleContact(chatId: number, contact: TelegramBot.Contact, user: TelegramBot.User): Promise<void> {
-    try {
-      console.log(`📞 Получен контакт от ${user.id}: ${contact.phone_number}`);
-
-      const session = this.sessions.get(chatId);
-      if (!session || session.step !== 'contact') return;
-
-      // Обновляем телефон пользователя в БД
-      const phoneUpdated = await this.userService.updatePhone(user.id, contact.phone_number);
-
-      if (!phoneUpdated) {
-        console.warn(`⚠️ Телефон не обновлен в БД, но продолжаем процесс`);
-      } else {
-        console.log(`✅ Телефон обновлен в БД для пользователя ${user.id}`);
-      }
-
-      // Небольшая задержка для синхронизации БД
-      await new Promise(resolve => setTimeout(resolve, 500));
-
-      // Переходим к следующему шагу
-      session.data.userId = user.id;
-      this.sessions.set(chatId, session);
-
-      // Переходим к следующему шагу
-      session.step = 'notes';
-      session.data.userId = user.id;
-      this.sessions.set(chatId, session);
-
-      // Сразу спрашиваем заметки
+    const session = this.sessions.get(chatId);
+    if (!session || session.step !== 'contact' || session.data.userId !== user.id) return;
+    if (contact.user_id !== user.id || !await this.userService.updatePhone(user.id, contact.phone_number)) {
       await this.bot.sendMessage(
         chatId,
-        `📝 <b>Пара нюансов</b>\n\n` +
-        `Будет круто, если напишешь:\n` +
-        `🩹 травмы или ограничения\n` +
-        `🎯 цель на занятие\n\n` +
-        `👇 это не обязательно, но очень помогает 💛`,
-        {
-          parse_mode: 'HTML',
-          reply_markup: {
-            inline_keyboard: [
-              [{ text: '✅ Нет, всё отлично', callback_data: 'notes_skip' }]
-            ]
-          }
-
-        }
+        'Не удалось сохранить номер. Отправьте свой контакт кнопкой «📱 Отправить номер».',
+        { reply_markup: contactKeyboard }
       );
-
-
-    } catch (error) {
-      console.error('Contact error:', error);
-
-      // Даже при ошибке продолжаем процесс
-      const session = this.sessions.get(chatId);
-      if (session) {
-        session.data.userId = user.id;
-        this.sessions.set(chatId, session);
-
-      }
+      return;
     }
+    await this.showNotesPrompt(session);
+  }
+
+  private async showNotesPrompt(session: BookingSession): Promise<void> {
+    const chatId = session.chatId;
+    await this.bot.sendMessage(chatId, '✅ Номер сохранён.', {
+      reply_markup: { remove_keyboard: true },
+    });
+    const prompt = await this.bot.sendMessage(
+      chatId,
+      '📝 <b>Пожелания к занятию</b>\n\n' +
+      'Если хочешь, расскажи, что тебе хотелось бы отработать. Можно сразу перейти к брони.',
+      {
+        parse_mode: 'HTML',
+        reply_markup: {
+          inline_keyboard: [
+            [{ text: 'Пропустить пожелания', callback_data: 'notes_skip' }]
+          ]
+        }
+      }
+    );
+    session.notesMessageId = prompt.message_id;
+    session.step = 'notes';
   }
 
   async handleMessage(chatId: number, text: string, user?: TelegramBot.User): Promise<void> {
     const session = this.sessions.get(chatId);
     if (!session || !user) return;
 
-    switch (session.step) {
-      case 'notes':
-        await this.handleNotes(chatId, text);
-        break;
-
-      case "choose_date":
-        await this.handleSingleLessonDate(chatId, text);
-        break;
-
+    if (session.step === 'notes') {
+      await this.handleNotes(chatId, text);
+    } else if (session.step === 'contact') {
+      await this.bot.sendMessage(chatId, 'Чтобы продолжить, отправь свой контакт кнопкой ниже.', { reply_markup: contactKeyboard });
     }
   }
 
-  async handleNotes(chatId: number, notes: string): Promise<void> {
+  async handleNotes(chatId: number, notes: string, messageId?: number): Promise<void> {
     const session = this.sessions.get(chatId);
-    if (!session) return;
-
-    session.data.notes = notes === 'нет' ? '' : notes;
-    session.step = 'payment';
-    this.sessions.set(chatId, session);
-
-    await this.askPaymentMethod(chatId);
-  }
-
-  private async askPaymentMethod(chatId: number): Promise<void> {
-    await this.bot.sendMessage(
-      chatId,
-      `💳 <b>Как оплатить занятие</b>\n\n` +
-      `Оплатить можно <b>любым удобным способом</b> — переводом по реквизитам ниже 👇\n\n` +
-      `<b>Получатель:</b>\n` +
-      `Анна Карелина\n\n` +
-      `<b>Способы оплаты:</b>\n` +
-      `📞 <b>По номеру телефона:</b> +7 915 673-28-91 (на ТБанк)\n\n` +
-      `Ваша заявка автоматически попадёт к Ане — она проверит оплату и подтвердит запись.\n\n` +
-      `⏳ Обычно подтверждение занимает до <b>24 часов</b>.\n\n` +
-      `Когда будете готовы — нажмите кнопку ниже 👇`,
-      {
-        parse_mode: 'HTML',
-        reply_markup: {
-          inline_keyboard: [
-            [{ text: '✅ Я оплатил(а)', callback_data: 'booking_confirm' }],
-            [{ text: '❌ Отменить запись', callback_data: 'booking_cancel' }]
-          ]
-        }
-      }
-    );
-  }
-
-
-  async handlePaymentMethod(chatId: number, method: string): Promise<void> {
-    const session = this.sessions.get(chatId);
-    if (!session) return;
-
-    session.data.paymentMethod = method;
-    session.step = 'summary';
-    this.sessions.set(chatId, session);
-
-    console.log(`📊 Данные сессии перед сводкой:`, {
-      chatId,
-      step: session.step,
-      userId: session.data.userId,
-      paymentMethod: session.data.paymentMethod
-    });
-
-    await this.showSummary(chatId);
-  }
-
-  private async showSummary(chatId: number): Promise<void> {
-    const session = this.sessions.get(chatId);
-    if (!session) return;
-
+    if (!session || session.step !== 'notes' || (messageId !== undefined && session.notesMessageId !== messageId)) return;
     try {
-      const program = await this.programService.getById(session.programId);
-      if (!program) return;
-
-      // ПОЛУЧАЕМ АКТУАЛЬНЫЕ ДАННЫЕ ПОЛЬЗОВАТЕЛЯ ИЗ БАЗЫ
-      const user = await this.userService.getByTelegramId(session.data.userId || chatId);
-
-      if (!user) {
-        console.error(`❌ Пользователь не найден для чата ${chatId}`);
-        await this.bot.sendMessage(chatId, '❌ Ошибка: пользователь не найден');
+      const [program, user] = await Promise.all([
+        this.programService.getById(session.programId), this.userService.getByTelegramId(chatId),
+      ]);
+      if (!program || !isProgramOpen(program)) {
+        await this.sendBookingProblem(chatId, 'Это занятие уже закрыто для записи.');
         return;
       }
-
-      console.log(`📊 Данные пользователя для сводки:`, {
-        id: user.id,
-        name: `${user.first_name} ${user.last_name || ''}`,
-        phone: user.phone,
-        telegramId: user.telegram_id
-      });
-
-      const paymentMethods: Record<string, string> = {
-        'tinkoff': 'Тинькофф',
-      };
-
-      // Определяем сумму
-      let amount = program.price;
-      if (program.type === 'open_group') {
-        amount = session.data.selectedOption === 'single'
-          ? (program.single_price || program.price)
-          : program.price;
+      const amount = session.data.selectedOption === 'single' ? program.single_price : program.price;
+      if (!amount || !user?.phone) {
+        await this.sendBookingProblem(chatId, 'Не удалось подготовить бронь. Попробуй заново или напиши Ане.');
+        return;
       }
-
-      const message = `📋 <b>Проверьте данные заявки:</b>\n\n` +
-        `<b>Программа:</b> ${program.title}\n` +
-        (program.type === 'open_group' && session.data.selectedOption
-          ? `<b>Вариант:</b> ${session.data.selectedOption === 'single' ? 'Разовое' : '4 занятия'}\n`
-          : '') +
-        `<b>Имя:</b> ${user.first_name || ''} ${user.last_name || ''}\n` +
-        `<b>Телефон:</b> ${user.phone || '<i>не указан</i>'}\n` +
-        `<b>Способ оплаты:</b> ${paymentMethods[session.data.paymentMethod || ''] || 'не выбран'}\n` +
-        `<b>Заметки:</b> ${session.data.notes || 'нет'}\n` +
-        `<b>Сумма:</b> ${formatCurrency(amount)}\n\n` +
-        `<b>Всё верно?</b>`;
-
-      console.log(`📨 Отправка сводки пользователю ${chatId}:`, message);
-
-      await this.bot.sendMessage(chatId, message, {
-        parse_mode: 'HTML',
-        reply_markup: {
-          inline_keyboard: [
-            [
-              { text: '✅ Да, отправить', callback_data: 'booking_confirm' },
-              { text: '❌ Нет, отменить', callback_data: 'booking_cancel' }
-            ]
-          ]
-        }
+      const reservation = await this.applicationService.reserve({
+        program_id: program.id,
+        user_id: user.id,
+        user_name: user.first_name || 'Ученица',
+        user_phone: user.phone,
+        payment_method: 'tinkoff',
+        user_notes: notes === 'нет' ? '' : notes.trim().slice(0, 1000),
+        session_id: session.data.selectedOption === 'single' ? session.data.sessionId : null,
+        session_ids: session.data.selectedOption === 'full' ? session.data.selectedSessions : null,
+        amount,
+        status: 'pending',
       });
-
+      this.sessions.delete(chatId);
+      if (session.notesMessageId) {
+        await this.bot.editMessageReplyMarkup({ inline_keyboard: [] }, {
+          chat_id: chatId, message_id: session.notesMessageId,
+        }).catch(() => undefined);
+      }
+      await this.showPaymentCard(chatId, reservation, program.title, program.schedule);
     } catch (error) {
-      console.error('Ошибка показа сводки:', error);
-      await this.bot.sendMessage(chatId, '❌ Ошибка при формировании сводки');
+      const message = bookingErrorMessage(error);
+      if (!message) console.error('Could not reserve a booking');
+      await this.sendBookingProblem(chatId, message || 'Не удалось открыть бронь. Проверь «Мои занятия» или попробуй снова.');
     }
+  }
+
+  async handleReservation(
+    chatId: number, applicationId: number, action: 'open' | 'report' | 'cancel' | 'release',
+  ): Promise<void> {
+    const user = await this.userService.getByTelegramId(chatId);
+    const app = user && await this.applicationService.getForUser(applicationId, user.id);
+    if (!user || !app) {
+      await this.sendBookingProblem(chatId, 'Заявка не найдена. Открой свои записи.');
+      return;
+    }
+    const title = app.programs?.title || 'Занятие';
+    const schedule = app.programs?.schedule;
+    if (action === 'open') {
+      await this.showPaymentCard(chatId, app, title, schedule);
+      return;
+    }
+    if (action === 'cancel' || action === 'release') {
+      if (!['reserved', 'expired'].includes(paymentState(app))) {
+        await this.showPaymentCard(chatId, app, title, schedule);
+        return;
+      }
+      if (action === 'cancel') {
+        await this.bot.sendMessage(chatId, `Отменить бронь №${app.id}? Если ты уже перевела деньги, отметь перевод в карточке брони.`, {
+          reply_markup: { inline_keyboard: [
+            [{ text: 'Да, отменить бронь', callback_data: `payment_release_${app.id}` }],
+            [{ text: '← К брони', callback_data: `payment_open_${app.id}` }],
+          ] },
+        });
+      } else if (await this.applicationService.releaseReservation(app.id, user.id)) {
+        await this.bot.sendMessage(chatId, 'Бронь отменена. Можно выбрать другое занятие.', {
+          reply_markup: { inline_keyboard: [[{ text: 'Выбрать занятие', callback_data: 'nav_programs' }]] },
+        });
+      } else {
+        await this.sendBookingProblem(chatId, 'Статус заявки изменился. Посмотри его в «Моих занятиях».');
+      }
+      return;
+    }
+    if (!['reserved', 'expired'].includes(paymentState(app))) {
+      await this.showPaymentCard(chatId, app, title, schedule);
+      return;
+    }
+    try {
+      const { application, changed } = await this.applicationService.reportPayment(app.id, user.id);
+      if (changed) {
+        await this.notificationService.sendNewApplication(application, {
+          programTitle: title,
+          userName: application.user_name,
+          telegramUsername: user.username,
+          phone: application.user_phone,
+        }).catch(() => console.error('Could not send application notification'));
+      }
+      await this.showPaymentCard(chatId, application, title, schedule);
+    } catch (error) {
+      const message = bookingErrorMessage(error);
+      if (!message) console.error('Could not report payment');
+      await this.sendBookingProblem(chatId, message || 'Не удалось отметить перевод. Открой бронь в «Моих занятиях» и попробуй снова.');
+    }
+  }
+
+  private async showPaymentCard(chatId: number, app: Application, title: string, schedule?: string): Promise<void> {
+    const state = paymentState(app);
+    const rows: TelegramBot.InlineKeyboardButton[][] = [];
+    let text = `<b>${escapeHtml(title)}</b>\nБронь №${app.id} · ${formatCurrency(app.amount)}\n\n`;
+    if (state === 'reserved' || state === 'expired') {
+      const selected = app.session_id ? [app.session_id] : app.session_ids ?? [];
+      if (selected.length) {
+        const dates = (await this.programService.getSessions(app.program_id)).filter(date => selected.includes(date.id));
+        if (dates.length) {
+          text += dates.map(date => `• ${formatDate(date.session_date)} — ${escapeHtml(date.session_time)}`).join('\n') + '\n\n';
+        }
+      }
+      if (!selected.length && schedule?.trim()) {
+        text += `Расписание: ${escapeHtml(schedule.trim().slice(0, 350))}\n\n`;
+      }
+      if (state === 'reserved' && app.payment_hold_until) {
+        text += `⏳ <b>Место удерживается до ${formatStudioDeadline(app.payment_hold_until)}</b>\n\n` +
+          `Переведи <b>${formatCurrency(app.amount)}</b> по номеру <code>${escapeHtml(config.anna.phone)}</code>\n` +
+          'Т-Банк · Анна Карелина\n\nПосле перевода нажми кнопку ниже до указанного времени.';
+        rows.push([{ text: '✅ Я перевела деньги', callback_data: `payment_report_${app.id}` }]);
+        rows.push([{ text: 'Отменить бронь', callback_data: `payment_cancel_${app.id}` }]);
+      } else {
+        text += 'Время брони вышло, место могло освободиться. Если ты уже перевела деньги, сообщи об этом Ане.';
+        rows.push([{ text: 'Я уже перевела деньги', callback_data: `payment_report_${app.id}` }]);
+      }
+    } else if (state === 'review') {
+      text += isLatePayment(app)
+        ? '⏳ Аня проверит перевод. Отметка пришла после окончания брони, поэтому место ещё нужно уточнить.'
+        : '⏳ Перевод отмечен. Аня сверит оплату и пришлёт подтверждение.';
+    } else {
+      text += state === 'confirmed' ? '✅ Запись подтверждена. Даты и адрес смотри в «Моих занятиях».' : 'Бронь закрыта.';
+    }
+    rows.push(state === 'confirmed'
+      ? [{ text: 'Мои занятия', callback_data: 'nav_my_bookings' }]
+      : [{ text: 'К броням и заявкам', callback_data: 'mine_applications_0' }]);
+    rows.push([{ text: 'Написать Ане', url: 'https://t.me/anv_karelina' }]);
+    await this.bot.sendMessage(chatId, text, { parse_mode: 'HTML', reply_markup: { inline_keyboard: rows } });
   }
 
   async confirmBooking(chatId: number): Promise<void> {
+    await this.sendBookingProblem(chatId, 'Эта кнопка из старой версии. Если ты уже перевела деньги, напиши Ане.');
+  }
+
+  private async sendBookingProblem(chatId: number, text: string): Promise<void> {
+    await this.bot.sendMessage(chatId, text, {
+      reply_markup: { inline_keyboard: [
+        [{ text: 'Мои занятия', callback_data: 'nav_my_bookings' }],
+        [{ text: 'К занятиям', callback_data: 'nav_programs' }],
+        [{ text: 'Написать Ане', url: 'https://t.me/anv_karelina' }],
+      ] },
+    });
+  }
+
+  async cancelBooking(chatId: number, messageId: number): Promise<void> {
     const session = this.sessions.get(chatId);
     if (!session) return;
-
-    try {
-      const program = await this.programService.getById(session.programId);
-      const user = await this.userService.getByTelegramId(session.data.userId || 0);
-      if (!session.data.userId) {
-        throw new Error("UserId missing in session");
-      }
-      if (!program || !user) {
-        throw new Error('Program or user not found');
-      }
-      if (!user.phone) {
-        session.step = "contact";
-        await this.askForContact(chatId, program, user);
-        return;
-      }
-
-      // Определяем сумму
-      let amount = program.price;
-      if (program.type === 'open_group') {
-        amount = session.data.selectedOption === 'single'
-          ? (program.single_price || program.price)
-          : program.price;
-      }
-
-      // Создаем заявку
-      const application = await this.applicationService.create({
-        program_id: program.id,
-        user_id: user.id,
-        user_name: `${user.first_name}`.trim(),
-        user_phone: user.phone || "",
-        payment_method: session.data.paymentMethod,
-        user_notes: session.data.notes,
-        // если full → session_id не нужен
-        session_id: session.data.selectedOption === "single"
-          ? session.data.sessionId
-          : null,
-        session_ids: session.data.selectedSessions || null,
-        amount,
-        status: "pending"
-      });
-
-      if (!application) {
-        throw new Error('Failed to create application');
-      }
-
-      // Отправляем уведомление Ане
-      await this.notificationService.sendNewApplication(application, {
-        programTitle: program.title,
-        userName: user.first_name || '',
-        telegramUsername: user.username,
-        phone: user.phone
-      });
-
-      // Удаляем сессию
-      this.sessions.delete(chatId);
-      await this.removeKeyboard(chatId); // ← добавляем
-
-      // Отправляем подтверждение пользователю
-      await this.sendConfirmation(chatId, program, application.id);
-    } catch (error) {
-      console.error('Confirm booking error:', error);
-      await this.bot.sendMessage(chatId, '❌ Ошибка при создании заявки');
-    }
-  }
-
-  private async sendConfirmation(chatId: number, program: any, applicationId: number): Promise<void> {
-    await this.bot.sendMessage(
-      chatId,
-      `🎉 <b>Заявка отправлена!</b>\n\n` +
-      `<b>Программа:</b> ${program.title}\n` +
-      `<b>ID заявки:</b> ${applicationId}\n\n` +
-      `<b>Что дальше:</b>\n` +
-      `1. Аня проверит вашу заявку\n` +
-      `2. Подтвердит оплату\n` +
-      `3. Отправит подтверждение записи\n\n` +
-      `<b>Обычно это занимает до 24 часов.</b>\n\n` +
-      `<b>Контакты для вопросов:</b>\n` +
-      `📱 Telegram: @anv_karelina\n` +
-      `📞 Телефон: +79156732891`,
-      {
-        parse_mode: 'HTML',
-        reply_markup: {
-          inline_keyboard: [[
-            { text: '💬 Написать Ане', url: 'https://t.me/anv_karelina' },
-            { text: '🏠 В начало', callback_data: 'nav_start' }
-          ]]
-        }
-      }
-    );
-  }
-
-  async cancelBooking(chatId: number): Promise<void> {
+    const activeButtons = {
+      option: session.optionMessageId,
+      choose_date: session.pickerMessageId,
+      choose_dates_full: session.pickerMessageId,
+      contact: session.contactMessageId,
+      notes: undefined,
+    };
+    if (activeButtons[session.step] !== messageId) return;
     this.sessions.delete(chatId);
-    await this.removeKeyboard(chatId); // ← добавляем
-
     await this.bot.sendMessage(
       chatId,
       '❌ Запись отменена\n\n' +
@@ -519,325 +430,154 @@ export class BookingHandler {
   }
 
 
-  async selectOpenGroupOption(
-    chatId: number,
-    option: "single" | "full",
-    programId: number,
-    user: TelegramBot.User
-  ) {
+  async selectOpenGroupOption(chatId: number, option: 'single' | 'full', programId: number, messageId: number) {
     const session = this.sessions.get(chatId);
-    if (!session) return;
-
-    session.data.selectedOption = option;
-
+    if (!session || session.step !== 'option' || session.programId !== programId || session.optionMessageId !== messageId) return;
     const program = await this.programService.getById(programId);
-    if (!program) return;
-
-    // 🎫 Разовое занятие → спрашиваем дату
-    if (option === "single") {
-      session.step = "choose_date";
-      this.sessions.set(chatId, session);
-
-      await this.askSingleLessonDate(chatId, program);
+    if (!program || !isProgramOpen(program) || (option === 'single' && !program.single_price)) {
+      await this.sendBookingProblem(chatId, 'Этот вариант уже недоступен.');
       return;
     }
-    if (option === "full") {
-      session.step = "choose_dates_full";
-      this.sessions.set(chatId, session);
-
-      // запускаем новый picker
-      await this.showFullDatesPicker(chatId, programId);
+    const dates = await this.getPickerDates(session);
+    if (dates.filter(date => date.free_places > 0).length < (option === 'full' ? 4 : 1)) {
+      await this.showOpenGroupOptions(chatId, program);
       return;
     }
-
-
-
-    // 📦 Курс → продолжаем как обычно
-    session.step = "contact";
-    this.sessions.set(chatId, session);
-
-    await this.askForContact(chatId, program, user);
+    await this.renderDatePicker(session, dates, option, 0, false);
+    session.data.selectedOption = option;
+    session.step = option === 'full' ? 'choose_dates_full' : 'choose_date';
   }
 
-  private async askSingleLessonDate(chatId: number, program: any) {
-    let sessions = await this.programService.getSessions(program.id);
-
-    if (!sessions.length) {
-      await this.bot.sendMessage(
-        chatId,
-        "⚠️ Для этой группы пока не заведены даты занятий."
-      );
-      return;
-    }
-
-    // ================================
-    // ✅ 1) фильтр: только текущий месяц программы
-    // ================================
-    const start = new Date(program.start_date);
-
-    const programMonth = start.getMonth(); // 0-11
-    const programYear = start.getFullYear();
-
-    sessions = sessions.filter((s: any) => {
-      const d = new Date(s.session_date);
-      return (
-        d.getMonth() === programMonth &&
-        d.getFullYear() === programYear
-      );
-    });
-
-    // ================================
-    // ✅ 2) фильтр: только будущие даты
-    // ================================
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-
-    sessions = sessions.filter((s: any) => {
-      const d = new Date(s.session_date);
-      return d >= today;
-    });
-
-    // если после фильтра ничего не осталось
-    if (!sessions.length) {
-      await this.bot.sendMessage(
-        chatId,
-        "⚠️ В этом месяце больше нет доступных занятий."
-      );
-      return;
-    }
-
-    // ================================
-    // ✅ 3) красивый формат кнопок
-    // ================================
-    const keyboard = sessions.map((s: any) => {
-      const dateObj = new Date(s.session_date);
-
-      const prettyDate = dateObj.toLocaleDateString("ru-RU", {
-        day: "2-digit",
-        month: "long"
-      });
-
-      const weekday = dateObj.toLocaleDateString("ru-RU", {
-        weekday: "short"
-      });
-
-      return [
-        {
-          text: `📅 ${prettyDate} (${weekday}) — ${s.session_time}`,
-          callback_data: `single_date_${s.id}` // ✅ важно
-        }
-      ];
-    });
-
-
-    keyboard.push([{ text: "❌ Отмена", callback_data: "booking_cancel" }]);
-
-    // ================================
-    // ✅ отправляем сообщение
-    // ================================
-    await this.bot.sendMessage(
-      chatId,
-      `🎫 <b>Разовое занятие</b>\n\nВыберите дату занятия:`,
-      {
-        parse_mode: "HTML",
-        reply_markup: { inline_keyboard: keyboard }
-      }
-    );
+  private async getPickerDates(session: BookingSession): Promise<AvailableSession[]> {
+    return (await this.programService.getSessionAvailability(session.programId)).filter(isUpcomingSession);
   }
 
-
-  async handleSingleLessonDate(chatId: number, text: string) {
-    const session = this.sessions.get(chatId);
-    if (!session) return;
-
-    const regex = /^\d{4}-\d{2}-\d{2}$/;
-
-    if (!regex.test(text)) {
-      await this.bot.sendMessage(
-        chatId,
-        "❌ Неверный формат даты.\nВведите так: 2026-02-10"
-      );
-      return;
-    }
-
-    // сохраняем дату как заметку
-    session.data.notes = `Разовое занятие на дату: ${text}`;
-
-    // продолжаем стандартный поток
-    session.step = "contact";
-    this.sessions.set(chatId, session);
-
-    const program = await this.programService.getById(session.programId);
-    if (!program) return;
-
-    await this.askForContact(chatId, program, {} as any);
-  }
-
-
-  async selectSingleLessonDate(chatId: number, sessionId: number) {
-    const session = this.sessions.get(chatId);
-    if (!session) return;
-    session.data.sessionId = sessionId;
-
-    const count = await this.bookingService.countParticipantsForSession(sessionId);
-
-    if (count >= 10) {
-      await this.bot.sendMessage(
-        chatId,
-        "😔 На эту дату уже нет мест (10 человек).\nВыберите другую."
-      );
-      return;
-    }
-
-    // достаём тренировку из базы
-    const programSessions = await this.programService.getSessions(session.programId);
-
-    const chosen = programSessions.find((s: any) => s.id === sessionId);
-    if (!chosen) {
-      await this.bot.sendMessage(chatId, "❌ Не удалось найти занятие");
-      return;
-    }
-
-    // ✅ сохраняем session_id
-
-    // сохраняем красивую заметку
-    session.data.notes =
-      `Разовое занятие: ${chosen.session_date} (${chosen.session_time})`;
-
-    // дальше спрашиваем пожелания
-    session.step = "notes";
-    this.sessions.set(chatId, session);
-
-    await this.bot.sendMessage(
-      chatId,
-      "📝 Есть ли дополнительные пожелания?\n\nНапишите текстом или нажмите кнопку 👇",
-      {
-        reply_markup: {
-          inline_keyboard: [
-            [{ text: "✅ Нет, всё отлично", callback_data: "notes_skip" }]
-          ]
-        }
-      }
-    );
-  }
-  
-
-  private async showFullDatesPicker(chatId: number, programId: number) {
-    const session = this.sessions.get(chatId);
-    if (!session) return;
-
-    const sessions = await this.programService.getSessions(programId);
-
-    session.data.selectedSessions ||= [];
-    const selected = session.data.selectedSessions;
-
-    let text = `📅 <b>Выберите ровно 4 занятия:</b>\n\n`;
-
-    const keyboard = sessions.map((s: any) => {
-      const isSelected = selected.includes(s.id);
-
-      return [
-        {
-          text: `${isSelected ? "✅" : "⬜"} ${formatDate(s.session_date)} — ${s.session_time}`,
-          callback_data: `toggle_full_${s.id}`
-        }
-      ];
-    });
-
-    text += `\nВыбрано: <b>${selected.length}/4</b>\n`;
-
-    if (selected.length === 4) {
-      keyboard.push([
-        { text: "➡️ Продолжить", callback_data: "full_done" }
+  private async renderDatePicker(
+    session: BookingSession, dates: AvailableSession[], option: 'single' | 'full', page: number, edit: boolean,
+  ): Promise<void> {
+    const selected = session.data.selectedSessions ?? [];
+    const visibleDates = dates.filter(date => date.free_places > 0 || selected.includes(date.id));
+    const pageSize = 8;
+    const lastPage = Math.max(0, Math.ceil(visibleDates.length / pageSize) - 1);
+    const currentPage = Math.min(page, lastPage);
+    const rows: TelegramBot.InlineKeyboardButton[][] = visibleDates
+      .slice(currentPage * pageSize, (currentPage + 1) * pageSize)
+      .map(date => [{
+        text: `${selected.includes(date.id) ? '✓ ' : ''}${formatDate(date.session_date)} · ${date.session_time.slice(0, 5)}${date.free_places ? '' : ' · занято'}`,
+        callback_data: `${option === 'full' ? 'toggle_full' : 'single_date'}_${date.id}`,
+      }]);
+    if (lastPage > 0) {
+      rows.push([
+        ...(currentPage > 0 ? [{ text: '← Раньше', callback_data: `booking_dates_${currentPage - 1}` }] : []),
+        ...(currentPage < lastPage ? [{ text: 'Позже →', callback_data: `booking_dates_${currentPage + 1}` }] : []),
       ]);
     }
-
-    keyboard.push([{ text: "❌ Отмена", callback_data: "booking_cancel" }]);
-
-    // ✅ Если сообщение уже есть → редактируем
-    if (session.pickerMessageId) {
+    if (option === 'full' && selected.length === 4) {
+      rows.push([{ text: 'Продолжить с 4 датами', callback_data: 'full_done' }]);
+    }
+    rows.push([{ text: '← К вариантам', callback_data: 'booking_options_back' }]);
+    const text = option === 'full'
+      ? `<b>Выбери 4 даты</b>\nВыбрано ${selected.length} из 4.${selected.length ? '\n\n' +
+        dates.filter(date => selected.includes(date.id))
+          .map(date => `• ${formatDate(date.session_date)} · ${escapeHtml(date.session_time)}`).join('\n') : ''}`
+      : '<b>На какую дату записать?</b>';
+    const options = { parse_mode: 'HTML' as const, reply_markup: { inline_keyboard: rows } };
+    if (edit && session.pickerMessageId) {
       await this.bot.editMessageText(text, {
-        chat_id: chatId,
-        message_id: session.pickerMessageId,
-        parse_mode: "HTML",
-        reply_markup: { inline_keyboard: keyboard }
+        ...options, chat_id: session.chatId, message_id: session.pickerMessageId,
       });
-    }
-
-    // ✅ Если ещё нет → отправляем первое сообщение
-    else {
-      const sent = await this.bot.sendMessage(chatId, text, {
-        parse_mode: "HTML",
-        reply_markup: { inline_keyboard: keyboard }
-      });
-
-      session.pickerMessageId = sent.message_id;
-      this.sessions.set(chatId, session);
-    }
-  }
-
-
-
-  async toggleFullSession(chatId: number, sessionId: number) {
-    const session = this.sessions.get(chatId);
-    if (!session) return;
-
-    session.data.selectedSessions ||= [];
-    let selected = session.data.selectedSessions;
-
-    if (selected.includes(sessionId)) {
-      selected = selected.filter(id => id !== sessionId);
     } else {
-      if (selected.length >= 4) {
-        await this.bot.answerCallbackQuery(chatId.toString(), {
-          text: "Можно выбрать только 4 занятия"
-        });
-        return;
-      }
-      selected.push(sessionId);
+      const message = await this.bot.sendMessage(session.chatId, text, options);
+      session.pickerMessageId = message.message_id;
     }
-
-    session.data.selectedSessions = selected;
-    this.sessions.set(chatId, session);
-
-    // ✅ просто обновляем сообщение
-    await this.showFullDatesPicker(chatId, session.programId);
+    session.datesPage = currentPage;
   }
 
-  async finishFullBooking(chatId: number) {
+  async changeDatePage(chatId: number, page: number, messageId: number) {
     const session = this.sessions.get(chatId);
-    if (!session) return;
+    if (!session || session.pickerMessageId !== messageId || session.datesPage === page ||
+      (session.step !== 'choose_date' && session.step !== 'choose_dates_full')) return;
+    const dates = await this.getPickerDates(session);
+    await this.renderDatePicker(session, dates, session.step === 'choose_dates_full' ? 'full' : 'single', page, true);
+  }
 
-    if (!session.data.selectedSessions || session.data.selectedSessions.length !== 4) {
-      await this.bot.sendMessage(chatId, "⚠️ Нужно выбрать ровно 4 занятия.");
+  async backToOptions(chatId: number, messageId: number) {
+    const session = this.sessions.get(chatId);
+    if (!session || session.pickerMessageId !== messageId ||
+      (session.step !== 'choose_date' && session.step !== 'choose_dates_full')) return;
+    const program = await this.programService.getById(session.programId);
+    if (!program || !isProgramOpen(program)) {
+      await this.sendBookingProblem(chatId, 'Это занятие уже закрыто для записи.');
       return;
     }
+    await this.showOpenGroupOptions(chatId, program);
+    session.step = 'option';
+    session.pickerMessageId = undefined;
+    session.data.selectedSessions = [];
+    session.data.sessionId = undefined;
+    await this.bot.editMessageReplyMarkup({ inline_keyboard: [] }, {
+      chat_id: chatId, message_id: messageId,
+    }).catch(() => undefined);
+  }
 
-    // ✅ убираем picker-сообщение
-    if (session.pickerMessageId) {
-      await this.bot.editMessageReplyMarkup(
-        { inline_keyboard: [] },
-        {
-          chat_id: chatId,
-          message_id: session.pickerMessageId
-        }
-      );
+  async selectSingleLessonDate(chatId: number, sessionId: number, messageId: number) {
+    const session = this.sessions.get(chatId);
+    if (!session || session.step !== 'choose_date' || session.pickerMessageId !== messageId || !isTelegramId(sessionId)) return;
+    const program = await this.programService.getById(session.programId);
+    const dates = await this.getPickerDates(session);
+    if (!program || !isProgramOpen(program) || !dates.some(date => date.id === sessionId && date.free_places > 0)) {
+      await this.bot.sendMessage(chatId, 'Эта дата уже недоступна. Выбери другую.', {
+        reply_markup: { inline_keyboard: [[{ text: 'К занятиям', callback_data: 'nav_programs' }]] },
+      });
+      return;
     }
+    session.data.sessionId = sessionId;
+    await this.askForContact(chatId, program);
+    session.step = 'contact';
+    await this.bot.editMessageReplyMarkup({ inline_keyboard: [] }, {
+      chat_id: chatId, message_id: messageId,
+    }).catch(() => undefined);
+  }
 
-    session.step = "notes";
-    this.sessions.set(chatId, session);
+  async toggleFullSession(chatId: number, sessionId: number, messageId: number) {
+    const session = this.sessions.get(chatId);
+    if (!session || session.step !== 'choose_dates_full' || session.pickerMessageId !== messageId || !isTelegramId(sessionId)) return;
+    const selected = session.data.selectedSessions ?? [];
+    const dates = await this.getPickerDates(session);
+    session.data.selectedSessions = selected.filter(id => dates.some(date => date.id === id));
+    if (selected.includes(sessionId)) {
+      session.data.selectedSessions = session.data.selectedSessions.filter(id => id !== sessionId);
+    } else if (session.data.selectedSessions.length >= 4) {
+      await this.bot.sendMessage(chatId, 'Уже выбрано 4 даты. Сними отметку с одной даты, чтобы заменить её.');
+      return;
+    } else if (dates.some(date => date.id === sessionId && date.free_places > 0)) {
+      session.data.selectedSessions.push(sessionId);
+    } else {
+      await this.bot.sendMessage(chatId, 'Эта дата уже занята. Выбери другую.');
+      return;
+    }
+    await this.renderDatePicker(session, dates, 'full', session.datesPage ?? 0, true);
+  }
 
-    await this.bot.sendMessage(
-      chatId,
-      "📝 Есть ли дополнительные пожелания?\n\nНапишите текстом или нажмите кнопку 👇",
-      {
-        reply_markup: {
-          inline_keyboard: [
-            [{ text: "✅ Нет, всё отлично", callback_data: "notes_skip" }]
-          ]
-        }
-      }
-    );
+  async finishFullBooking(chatId: number, messageId: number) {
+    const session = this.sessions.get(chatId);
+    if (!session || session.step !== 'choose_dates_full' || session.pickerMessageId !== messageId) return;
+    const dates = await this.getPickerDates(session);
+    const selected = session.data.selectedSessions ?? [];
+    const program = await this.programService.getById(session.programId);
+    if (!program || !isProgramOpen(program)) {
+      await this.sendBookingProblem(chatId, 'Это занятие уже закрыто для записи.');
+      return;
+    }
+    if (selected.length !== 4 || selected.some(id => !dates.some(date => date.id === id && date.free_places > 0))) {
+      await this.bot.sendMessage(chatId, 'Проверь выбранные даты. Нужно четыре занятия со свободными местами.');
+      return;
+    }
+    await this.askForContact(chatId, program);
+    session.step = 'contact';
+    await this.bot.editMessageReplyMarkup({ inline_keyboard: [] }, {
+      chat_id: chatId, message_id: messageId,
+    }).catch(() => undefined);
   }
 
   private async handleIndividualBooking(chatId: number, program: any, user: TelegramBot.User) {
@@ -922,15 +662,16 @@ export class BookingHandler {
 
   private async removeKeyboard(chatId: number): Promise<void> {
     try {
-      await this.bot.sendMessage(chatId, '⏳', { reply_markup: { remove_keyboard: true } });
+      await this.bot.sendMessage(chatId, 'Вернулись в меню.', { reply_markup: { remove_keyboard: true } });
     } catch (error) {
       console.error('Ошибка удаления клавиатуры:', error);
     }
   }
 
   async resetSession(chatId: number): Promise<void> {
+    const wasAskingForContact = this.sessions.get(chatId)?.step === 'contact';
     this.sessions.delete(chatId);
-    await this.removeKeyboard(chatId);
+    if (wasAskingForContact) await this.removeKeyboard(chatId);
   }
 
 }

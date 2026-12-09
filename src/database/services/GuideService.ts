@@ -29,6 +29,13 @@ export class GuideService {
     return data || [];
   }
 
+  async getAllForAdmin(): Promise<Guide[]> {
+    const { data, error } = await supabase
+      .from('guides').select('*').order('is_published', { ascending: false }).order('sort_order');
+    if (error) throw error;
+    return data ?? [];
+  }
+
   async getByCategory(category: string): Promise<Guide[]> {
     const { data, error } = await supabase
       .from('guides')

@@ -14,6 +14,8 @@ export interface Application {
   updated_at: string;
   session_id?: number | null;
   session_ids?: number[] | null;
+  payment_hold_until?: string | null;
+  payment_reported_at?: string | null;
 
 }
 
