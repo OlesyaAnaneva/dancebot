@@ -20,6 +20,39 @@ test('Supabase client initializes without a native WebSocket', () => {
   });
 });
 
+test('a webhook deployment registers its URL with Telegram after the server starts', () => {
+  const output = execFileSync(process.execPath, ['-e', `
+    const assert = require('node:assert/strict');
+    const log = console.log;
+    let listening = false;
+    console.log = message => {
+      if (message.startsWith('Server started')) listening = true;
+      log(message);
+      if (message === 'Telegram webhook registered') process.exit(0);
+    };
+    globalThis.fetch = async (url, options) => {
+      assert.ok(listening);
+      assert.equal(url, 'https://api.telegram.org/botunused-test-token/setWebhook');
+      assert.deepEqual(JSON.parse(options.body), {
+        url: process.env.TELEGRAM_WEBHOOK_URL, secret_token: process.env.TELEGRAM_WEBHOOK_SECRET,
+        allowed_updates: ['message', 'callback_query'], max_connections: 1,
+      });
+      return Response.json({ ok: true, result: true });
+    };
+    require('./dist/server');
+  `], {
+    env: {
+      ...process.env, NODE_ENV: 'production', BOT_MODE: 'webhook', PORT: '0', ADMIN_CHAT_ID: '123',
+      TELEGRAM_BOT_TOKEN: 'unused-test-token', SUPABASE_URL: 'https://supabase.invalid',
+      SUPABASE_KEY: 'sb_secret_test', TELEGRAM_WEBHOOK_URL: 'https://bot.invalid/api/bot',
+      TELEGRAM_WEBHOOK_SECRET: 'synthetic-webhook-only-for-this-test',
+    },
+    encoding: 'utf8',
+    timeout: 5_000,
+  });
+  assert.match(output, /Telegram webhook registered/);
+});
+
 async function serve(t, secret, handleUpdate) {
   const app = express();
   const { authenticate, receive } = createWebhookHandler(secret, handleUpdate);
