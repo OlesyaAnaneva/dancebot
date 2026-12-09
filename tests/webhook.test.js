@@ -1,8 +1,24 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const { once } = require('node:events');
+const { execFileSync } = require('node:child_process');
 const express = require('express');
 const { createWebhookHandler } = require('../dist/webhook');
+
+test('Supabase client initializes without a native WebSocket', () => {
+  execFileSync(process.execPath, ['-e', `
+    globalThis.WebSocket = undefined;
+    const { supabase } = require('./dist/database/supabase');
+    supabase.from('programs').select('id');
+  `], {
+    env: {
+      ...process.env, NODE_ENV: 'test', BOT_MODE: 'webhook',
+      TELEGRAM_BOT_TOKEN: 'unused-test-token', SUPABASE_URL: 'https://supabase.invalid',
+      SUPABASE_KEY: 'sb_secret_test',
+    },
+    timeout: 10_000,
+  });
+});
 
 async function serve(t, secret, handleUpdate) {
   const app = express();
